@@ -1,0 +1,71 @@
+"""Application services for study material management, courses, and user-scoped Q&A."""
+
+from services.learning import (
+    BookmarkRecord,
+    DifficultQuestionRecord,
+    LearningService,
+    RevisionRecommendation,
+    StudyPlanActivityRecord,
+    StudyPlanRecord,
+)
+from services.materials import (
+    STATUS_FAILED,
+    STATUS_INDEXED,
+    STATUS_PROCESSING,
+    STATUS_UPLOADED,
+    CourseRecord,
+    DocumentPreview,
+    DocumentRecord,
+    MaterialService,
+)
+from services.qa import (
+    ConversationRecord,
+    ConversationSearchHit,
+    MessageFeedbackRecord,
+    MessageRecord,
+    QAService,
+    SavedNoteRecord,
+    group_conversations_by_date,
+)
+from services.study_tools import (
+    AttemptResult,
+    ExplanationResult,
+    FlashcardRecord,
+    PracticeExamRecord,
+    QuizRecord,
+    StudyNoteRecord,
+    StudyToolsService,
+    SummaryRecord,
+)
+
+__all__ = [
+    "AttemptResult",
+    "BookmarkRecord",
+    "ConversationRecord",
+    "ConversationSearchHit",
+    "CourseRecord",
+    "DifficultQuestionRecord",
+    "DocumentPreview",
+    "DocumentRecord",
+    "ExplanationResult",
+    "FlashcardRecord",
+    "LearningService",
+    "MaterialService",
+    "MessageFeedbackRecord",
+    "MessageRecord",
+    "PracticeExamRecord",
+    "QAService",
+    "QuizRecord",
+    "RevisionRecommendation",
+    "STATUS_FAILED",
+    "STATUS_INDEXED",
+    "STATUS_PROCESSING",
+    "STATUS_UPLOADED",
+    "SavedNoteRecord",
+    "StudyNoteRecord",
+    "StudyPlanActivityRecord",
+    "StudyPlanRecord",
+    "StudyToolsService",
+    "SummaryRecord",
+    "group_conversations_by_date",
+]

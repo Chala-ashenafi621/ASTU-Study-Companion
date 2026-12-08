@@ -1,0 +1,121 @@
+[
+  {
+    "id": "Q01",
+    "category": "answerable",
+    "question": "What is the minimum lecture and laboratory attendance required to sit for the final exam in CSE2101?",
+    "expected_pages": ["1"],
+    "required_evidence": [
+      ["80%", "100%", "attendance"]
+    ],
+    "ground_truth_note": "At least 80% of lectures and 100% of laboratory sessions."
+  },
+  {
+    "id": "Q02",
+    "category": "answerable",
+    "question": "What are the opening hours of the ASTU Central Library?",
+    "expected_pages": ["1"],
+    "required_evidence": [
+      ["8:00 AM", "10:00 PM", "Monday to Saturday"]
+    ],
+    "ground_truth_note": "Monday to Saturday from 8:00 AM to 10:00 PM, closed on public holidays."
+  },
+  {
+    "id": "Q03",
+    "category": "answerable",
+    "question": "What is the worst-case time complexity and auxiliary space of Merge Sort?",
+    "expected_pages": ["2"],
+    "required_evidence": [
+      ["Merge Sort", "O(n log n)", "O(n)"]
+    ],
+    "ground_truth_note": "Guaranteed O(n log n) worst-case time complexity and O(n) auxiliary space."
+  },
+  {
+    "id": "Q04",
+    "category": "answerable",
+    "question": "What load factor threshold and collision resolution techniques are recommended for hash tables?",
+    "expected_pages": ["3"],
+    "required_evidence": [
+      ["0.75", "separate chaining", "open addressing"]
+    ],
+    "ground_truth_note": "Load factor below 0.75; collisions resolved using separate chaining or open addressing."
+  },
+  {
+    "id": "Q05",
+    "category": "answerable",
+    "question": "What does SQL ACID stand for?",
+    "expected_pages": ["4"],
+    "required_evidence": [
+      ["Atomicity", "Consistency", "Isolation", "Durability"]
+    ],
+    "ground_truth_note": "Atomicity, Consistency, Isolation, and Durability."
+  },
+  {
+    "id": "Q06",
+    "category": "multi_evidence",
+    "question": "Compare the worst-case time complexity and extra space usage of Merge Sort and Quick Sort.",
+    "expected_pages": ["2"],
+    "required_evidence": [
+      ["Merge Sort", "O(n log n)", "O(n)"],
+      ["Quick Sort", "O(n^2)", "O(log n)"]
+    ],
+    "ground_truth_note": "Merge Sort: O(n log n) worst-case time, O(n) space; Quick Sort: O(n^2) worst-case time, O(log n) average stack space."
+  },
+  {
+    "id": "Q07",
+    "category": "multi_evidence",
+    "question": "Which data structures do BFS and DFS use, and what graph problems is each used for?",
+    "expected_pages": ["3"],
+    "required_evidence": [
+      ["BFS", "queue", "shortest paths"],
+      ["DFS", "stack", "topological"]
+    ],
+    "ground_truth_note": "BFS uses a queue for level-order traversal and shortest paths in unweighted graphs; DFS uses a stack/recursion for topological sorting and cycle detection."
+  },
+  {
+    "id": "Q08",
+    "category": "multi_evidence",
+    "question": "How is the CSE2101 final grade weighted, and what is the weekly deadline and late penalty for lab assignments?",
+    "expected_pages": ["1", "4"],
+    "required_evidence": [
+      ["50%", "Continuous assessment"],
+      ["Friday", "5:00 PM", "10%"]
+    ],
+    "ground_truth_note": "Requires Page 1 (50% continuous assessment, 50% final exam) and Page 4 (due Friday 5:00 PM EAT, 10% daily penalty up to 3 days)."
+  },
+  {
+    "id": "Q09",
+    "category": "multi_evidence",
+    "question": "What are the differences between First, Second, and Third Normal Form in database normalization?",
+    "expected_pages": ["4"],
+    "required_evidence": [
+      ["1NF", "atomic"],
+      ["2NF", "partial dependencies"],
+      ["3NF", "transitive dependencies"]
+    ],
+    "ground_truth_note": "1NF requires atomic values; 2NF removes partial dependencies; 3NF removes transitive dependencies."
+  },
+  {
+    "id": "Q10",
+    "category": "unanswerable",
+    "question": "What is the tuition fee per credit hour at ASTU?",
+    "expected_pages": [],
+    "required_evidence": [],
+    "ground_truth_note": "Unanswerable: tuition fees are not mentioned anywhere in the PDF."
+  },
+  {
+    "id": "Q11",
+    "category": "unanswerable",
+    "question": "Who is the current president of Adama Science and Technology University?",
+    "expected_pages": [],
+    "required_evidence": [],
+    "ground_truth_note": "Unanswerable: no university president or leadership names appear in the PDF."
+  },
+  {
+    "id": "Q12",
+    "category": "unanswerable",
+    "question": "What is the time complexity of Dijkstra's shortest path algorithm using a Fibonacci heap?",
+    "expected_pages": [],
+    "required_evidence": [],
+    "ground_truth_note": "Unanswerable: BFS and DFS are covered on Page 3, but Dijkstra's algorithm is never mentioned."
+  }
+]

@@ -1,0 +1,20 @@
+# Secrets & local environment
+.env
+.streamlit/secrets.toml
+
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime vector store, SQLite database, & user-uploaded study files
+chroma_db/
+data/*
+!data/.gitkeep
+!eval/astu_course_guide.pdf
+*.db
+*.db-wal
+*.db-shm
+.mail_outbox/
