@@ -1,4 +1,4 @@
-"""Study materials and course management UI component."""
+"""Knowledge Base and document organization UI component for ASTU AI Assistant."""
 
 from __future__ import annotations
 
@@ -337,8 +337,13 @@ def _render_document_card(
 
 
 def render_materials_page(user: User, materials: MaterialService) -> None:
-    """Render full course and document management workspace for the current user."""
-    st.subheader("Study Materials & Course Organizer")
+    """Render Knowledge Base document upload, indexing, preview, and organization view."""
+    h_l, h_r = st.columns([4, 1.2])
+    h_l.subheader("Knowledge Base")
+    h_l.caption("Upload, inspect, and organize documents indexed for ASTU AI Assistant.")
+    if h_r.button("← Back to Chat", key="kb_back_to_chat", use_container_width=True):
+        st.session_state["nav_page"] = "Chat"
+        st.rerun()
     courses = _render_courses_section(user, materials)
     st.divider()
     _render_upload_section(user, materials, courses)

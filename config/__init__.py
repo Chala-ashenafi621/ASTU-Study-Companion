@@ -1,4 +1,4 @@
-"""Configuration and prompt templates for ASTU Study Companion."""
+"""Configuration and prompt templates for ASTU AI Assistant."""
 
 from config.prompts import (
     GROUNDED_QA_TEMPLATE,

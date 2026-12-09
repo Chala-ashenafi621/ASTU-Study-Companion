@@ -1,32 +1,30 @@
-"""Modern conversational AI chat interface with streaming, stop/regenerate/edit/retry, attachments, and tools."""
+"""Modern ChatGPT/Gemini-inspired conversational AI interface for ASTU AI Assistant."""
 
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
 from auth.service import User
-from config.prompts import ANSWER_STYLES, CHAT_TOOL_INSTRUCTIONS
+from config.prompts import ANSWER_STYLES
 from rag.pipeline import QueryOptions
 from services.learning import LearningService
-from services.materials import MaterialService
+from services.materials import STATUS_INDEXED, MaterialService
 from services.qa import MessageRecord, QAService
 from utils.error_utils import StudyCompanionError
 from utils.export_utils import export_as_markdown, export_as_pdf
-from utils.file_utils import format_file_size, validate_file_payload, validate_raw_filename
 
 UPLOAD_EXTENSIONS = ["pdf", "docx", "txt", "md", "pptx", "csv", "xlsx"]
 
 PROMPT_SUGGESTIONS: list[tuple[str, str, str]] = [
     ("Explain a CS Concept", "Explain Big-O time and space complexity with concrete Python code examples.", "general"),
+    ("List My Documents", "What documents do I currently have uploaded and indexed in my knowledge base?", "auto"),
+    ("Find & Summarize Notes", "Search my uploaded materials, summarize the main topic, and highlight key definitions.", "auto"),
+    ("Summarize My Notes", "Summarize the key concepts and main takeaways from my uploaded materials.", "study_materials"),
+    ("Quiz Me on Materials", "Create five practice questions from my uploaded notes with answers and explanations.", "study_materials"),
     ("Debug Python Code", "Explain why binary search fails when mid = (low + high) // 2 or bounds are off-by-one, and show clean code.", "general"),
-    ("Study Plan Strategy", "Help me structure a 5-day revision schedule for university midterm exams.", "general"),
-    ("Summarize My Notes", "Summarize the key concepts and main takeaways from my uploaded study materials.", "study_materials"),
-    ("Quiz Me on Materials", "Create a 5-question practice quiz from my uploaded course materials with answers.", "study_materials"),
-    ("Extract Key Formulas", "List the most important definitions, rules, and formulas from my uploaded materials.", "study_materials"),
 ]
 
 
@@ -52,7 +50,7 @@ def _render_clickable_citations(
     if not sources:
         return
 
-    st.markdown("**Citations** *(click any source to inspect)*:")
+    st.markdown("**Sources** *(click to inspect)*:")
     cols = st.columns(min(len(sources), 4))
     for idx, src in enumerate(sources):
         filename = src.get("filename", "Unknown file")
@@ -102,6 +100,37 @@ def _render_clickable_citations(
                         pass
 
 
+def _render_agent_activity_expander(meta: dict[str, Any]) -> None:
+    """Render concise tool-execution details and action summary without exposing internal chain-of-thought."""
+    tool_calls: list[dict[str, Any]] = meta.get("tool_calls") or []
+    reasoning_summary: str = meta.get("reasoning_summary") or ""
+    if not meta.get("agent_used") and not tool_calls and not reasoning_summary:
+        return
+
+    title = (
+        f"🤖 AI Agent Activity ({len(tool_calls)} tool call(s))"
+        if tool_calls
+        else "🤖 AI Agent Activity (Direct Response)"
+    )
+    with st.expander(title, expanded=False):
+        if reasoning_summary:
+            st.markdown(f"**Summary:** {reasoning_summary}")
+        if tool_calls:
+            for idx, tc in enumerate(tool_calls, start=1):
+                tname = tc.get("tool_name", "unknown")
+                status = tc.get("status", "ok")
+                dur = tc.get("duration_ms")
+                args = tc.get("arguments") or {}
+                arg_str = ", ".join(f"{k}={repr(v)}" for k, v in args.items() if v not in (None, ""))
+                dur_str = f" · {dur:.0f} ms" if isinstance(dur, (int, float)) else ""
+                st.markdown(f"**{idx}. `{tname}({arg_str})`** — `{status}`{dur_str}")
+                preview = tc.get("output_preview")
+                if preview:
+                    st.caption(preview)
+        else:
+            st.caption("Answered directly without external retrieval tools.")
+
+
 def render_sources_expander(message: dict[str, Any]) -> None:
     """Render expandable source citations showing filename, type, page/slide, and retrieved text."""
     chunks: list[dict[str, Any]] = message.get("retrieved_chunks") or []
@@ -135,7 +164,7 @@ def render_sources_expander(message: dict[str, Any]) -> None:
                 score_text = f" (relevance: {score:.2f})" if isinstance(score, (int, float)) else ""
                 st.markdown(f"- **{filename}** — {loc_text}{score_text}")
         else:
-            st.info("No uploaded study materials were used for this answer.")
+            st.info("No knowledge base documents were used for this answer.")
 
         if meta:
             st.caption(
@@ -172,119 +201,62 @@ def _submit_question(
         st.error(f"Unable to answer right now: {exc}")
 
 
-def _stage_and_validate_files(
-    materials: MaterialService,
-    uploaded_files: list[Any],
-) -> list[dict[str, Any]]:
-    staged = list(st.session_state.get("staged_chat_files") or [])
-    existing_names = {item["name"] for item in staged}
-    for uf in uploaded_files:
-        if uf.name in existing_names:
-            continue
-        payload = uf.getvalue()
-        mime = getattr(uf, "type", None)
-        error_msg = ""
-        try:
-            clean_name = validate_raw_filename(uf.name, materials.config.allowed_extensions)
-            validate_file_payload(
-                filename=clean_name,
-                payload=payload,
-                max_size_bytes=materials.config.max_upload_size_bytes,
-                allowed_extensions=materials.config.allowed_extensions,
-                content_type=mime,
-            )
-        except StudyCompanionError as exc:
-            error_msg = str(exc)
-        staged.append(
-            {
-                "id": uuid.uuid4().hex[:10],
-                "name": uf.name,
-                "size": len(payload),
-                "type": mime or "",
-                "bytes": payload,
-                "error": error_msg,
-            }
-        )
-        existing_names.add(uf.name)
-    st.session_state["staged_chat_files"] = staged
-    return staged
-
-
-def _render_attachment_tray(
+def _render_top_bar(
     user: User,
-    qa_service: QAService,
     materials: MaterialService,
-    conversation_id: str | None,
-    course_id: str | None,
-) -> None:
-    with st.expander("Attach Files & Preview (Optional)", expanded=bool(st.session_state.get("staged_chat_files"))):
-        picked = st.file_uploader(
-            "Select files to attach to your next message",
-            type=UPLOAD_EXTENSIONS,
-            accept_multiple_files=True,
-            key="chat_tray_uploader",
-            help="Supported: PDF, DOCX, PPTX, TXT, MD, CSV, XLSX.",
-        )
-        if picked:
-            _stage_and_validate_files(materials, picked)
-
-        staged: list[dict[str, Any]] = list(st.session_state.get("staged_chat_files") or [])
-        if staged:
-            st.caption("Staged attachments (validated before sending):")
-            for item in staged:
-                c1, c2, c3 = st.columns([4, 2, 1])
-                ext = Path(item["name"]).suffix.upper().lstrip(".") or "FILE"
-                if item["error"]:
-                    c1.error(f"{item['name']} ({ext}, {format_file_size(item['size'])}) — {item['error']}")
-                else:
-                    c1.markdown(
-                        f'<span class="attach-pill">📎 <strong>{item["name"]}</strong> · {ext} · {format_file_size(item["size"])} · Ready</span>',
-                        unsafe_allow_html=True,
-                    )
-                c2.caption("Valid" if not item["error"] else "Invalid")
-                if c3.button("Remove", key=f"rm_staged_{item['id']}", use_container_width=True):
-                    st.session_state["staged_chat_files"] = [s for s in staged if s["id"] != item["id"]]
-                    st.rerun()
-
-
-def _render_chat_tools_bar(
-    user: User,
+    conv: Any,
+    assistant_mode: str,
     qa_service: QAService,
     conversation_id: str | None,
-    course_id: str | None,
-    document_ids: list[str] | None,
 ) -> None:
-    with st.expander("Assistant Tools (Summarize, Quiz, Flashcards, Notes, Code Debug)", expanded=False):
-        t_col1, t_col2 = st.columns([1, 2])
-        tool_key = t_col1.selectbox(
-            "Choose tool",
-            options=list(CHAT_TOOL_INSTRUCTIONS.keys()),
-            format_func=lambda k: k.replace("_", " ").title(),
-            key="chat_tool_select",
+    """Render a minimal ChatGPT/Gemini-style top context bar with quick Knowledge Base popover."""
+    indexed_docs = materials.list_documents(user.id, status=STATUS_INDEXED)
+    mode_labels = {
+        "auto": "✦ AI Agent · Auto",
+        "general": "💡 General AI",
+        "study_materials": "📚 Knowledge Base Only",
+    }
+    mode_badge = mode_labels.get(assistant_mode, "✦ AI Agent")
+    chat_title = conv.title if conv is not None else "New Chat"
+
+    bar_l, bar_r = st.columns([4, 1.3])
+    with bar_l:
+        st.markdown(
+            f'<div class="chat-context-bar">'
+            f'<span class="chat-context-title">{chat_title}</span>'
+            f'<span class="chat-context-meta">{mode_badge}</span>'
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        tool_input = t_col2.text_area(
-            "Topic, text, or code snippet (optional if documents are attached)",
-            height=78,
-            placeholder="Paste code to debug/explain, text to rewrite, or topic to summarize/quiz...",
-            key="chat_tool_input",
-        )
-        if st.button("Run Tool in Chat", key="run_chat_tool_btn"):
-            with st.spinner(f"Running {tool_key.replace('_', ' ')}..."):
-                try:
-                    conv, _ = qa_service.run_chat_tool(
-                        user_id=user.id,
-                        tool_name=tool_key,
-                        user_input=tool_input,
-                        conversation_id=conversation_id,
-                        course_id=course_id,
-                        document_ids=document_ids,
-                    )
-                    st.session_state["active_conversation_id"] = conv.id
-                    st.session_state["new_chat_mode"] = False
-                    st.query_params["chat"] = conv.id
-                    st.rerun()
-                except StudyCompanionError as exc:
-                    st.error(str(exc))
+    with bar_r:
+        with st.popover(f"📚 Knowledge ({len(indexed_docs)})", use_container_width=True):
+            if indexed_docs:
+                st.caption("Indexed documents available to the AI Agent:")
+                for doc in indexed_docs[:10]:
+                    ext = doc.file_type.upper().lstrip(".")
+                    course_txt = f" · {doc.course_name}" if doc.course_name else ""
+                    st.markdown(f"- **{doc.original_filename}** (`{ext}`, {doc.chunk_count} chunks{course_txt})")
+                if len(indexed_docs) > 10:
+                    st.caption(f"...and {len(indexed_docs) - 10} more document(s).")
+            else:
+                st.caption("No documents indexed yet. Attach files directly in chat or open Knowledge Base.")
+            if st.button("Open Knowledge Base", key="popover_open_kb", use_container_width=True):
+                st.session_state["nav_page"] = "Knowledge Base"
+                st.rerun()
+
+    if conv is not None and conv.attached_document_ids and assistant_mode != "general":
+        doc_names = []
+        for did in conv.attached_document_ids:
+            try:
+                doc_names.append(materials.get_document(user.id, did).original_filename)
+            except StudyCompanionError:
+                pass
+        if doc_names:
+            c_info, c_clr = st.columns([4, 1])
+            c_info.caption("📎 In conversation scope: " + ", ".join(doc_names))
+            if c_clr.button("Clear Scope", key=f"clr_conv_att_{conversation_id}", use_container_width=True):
+                qa_service.update_conversation_settings(user.id, conversation_id, attached_document_ids=[])
+                st.rerun()
 
 
 def render_chat_interface(
@@ -301,7 +273,7 @@ def render_chat_interface(
     compare_documents: bool,
     stream_responses: bool = True,
 ) -> None:
-    """Render full conversational AI chat interface with streaming, message controls, attachments, and tools."""
+    """Render clean ChatGPT/Gemini-inspired conversational AI interface with agent tools, citations, and attachments."""
     messages: list[MessageRecord] = []
     feedback_map: dict[str, Any] = {}
     conv = None
@@ -317,32 +289,34 @@ def render_chat_interface(
                 st.query_params.pop("chat", None)
                 return
 
-    if conv is not None and conv.attached_document_ids and assistant_mode != "general":
-            doc_names = []
-            for did in conv.attached_document_ids:
-                try:
-                    doc_names.append(materials.get_document(user.id, did).original_filename)
-                except StudyCompanionError:
-                    pass
-            if doc_names:
-                c_info, c_clr = st.columns([4, 1])
-                c_info.caption("📎 Conversation attachments in scope: " + ", ".join(doc_names))
-                if c_clr.button("Clear Scope", key=f"clr_conv_att_{conversation_id}", use_container_width=True):
-                    qa_service.update_conversation_settings(user.id, conversation_id, attached_document_ids=[])
-                    st.rerun()
+    _render_top_bar(
+        user=user,
+        materials=materials,
+        conv=conv,
+        assistant_mode=assistant_mode,
+        qa_service=qa_service,
+        conversation_id=conversation_id,
+    )
 
-    # Empty state with clickable prompt suggestions (Section 2 & 9)
+    # Centered welcome screen for new conversations
     if not messages:
-        st.markdown("#### How can I help you study today?")
-        st.caption(
-            "Ask any general question, paste code for debugging, or attach lecture notes below for citation-grounded answers."
+        st.markdown(
+            '<div class="welcome-wrap">'
+            '<div class="welcome-badge">✦ ASTU AI Assistant</div>'
+            '<h1 class="welcome-heading">What can I help you understand today?</h1>'
+            '<p class="welcome-sub">'
+            "Ask anything, attach documents directly in the message bar, or search your knowledge base. "
+            "The AI Agent automatically chooses the right tools and cites your sources."
+            "</p>"
+            "</div>",
+            unsafe_allow_html=True,
         )
         row1 = st.columns(3)
         row2 = st.columns(3)
         for idx, (label, suggestion_prompt, sug_mode) in enumerate(PROMPT_SUGGESTIONS):
             col = row1[idx] if idx < 3 else row2[idx - 3]
             if col.button(label, key=f"sug_btn_{idx}", use_container_width=True, help=suggestion_prompt):
-                with st.spinner("Generating response..."):
+                with st.spinner("Thinking..."):
                     _submit_question(
                         user=user,
                         qa_service=qa_service,
@@ -423,24 +397,30 @@ def render_chat_interface(
             # Assistant message rendering
             meta = msg.metadata or {}
             used_docs = bool(meta.get("used_documents")) or bool(msg.sources)
-            mode_badge = "📚 Study Materials" if used_docs else "💡 General AI"
-            status_badge = ""
+            agent_used = bool(meta.get("agent_used"))
+            tool_calls = meta.get("tool_calls") or []
+            mode_badge = "📚 Knowledge Base" if used_docs else "💡 General AI"
+            pills_html = ""
+            if agent_used:
+                pills_html += '<span class="mode-pill">✦ AI Agent</span>'
+            pills_html += f'<span class="mode-pill">{mode_badge}</span>'
             if msg.status == "stopped":
-                status_badge = '<span class="mode-pill">⏹ Stopped</span>'
+                pills_html += '<span class="mode-pill">⏹ Stopped</span>'
             elif msg.status == "failed":
-                status_badge = '<span class="mode-pill">⚠️ Failed</span>'
-            st.markdown(
-                f'<span class="mode-pill">{mode_badge}</span>{status_badge}',
-                unsafe_allow_html=True,
-            )
+                pills_html += '<span class="mode-pill">⚠️ Failed</span>'
+            for tc in tool_calls:
+                tname = tc.get("tool_name", "")
+                if tname:
+                    pills_html += f'<span class="tool-pill">🛠️ {tname}</span>'
+            st.markdown(pills_html, unsafe_allow_html=True)
 
             st.markdown(msg.content)
 
-            style_label = ANSWER_STYLES.get(msg.answer_style, (msg.answer_style, ""))[0]
             summary = meta.get("sources_summary", "")
-            if style_label or summary:
-                caption_parts = [p for p in (f"Style: {style_label}" if style_label else "", summary) if p]
-                st.caption(" · ".join(caption_parts))
+            if summary:
+                st.caption(summary)
+
+            _render_agent_activity_expander(meta)
 
             if msg.sources:
                 _render_clickable_citations(
@@ -458,8 +438,12 @@ def render_chat_interface(
                 }
             )
 
-            # Copy, Regenerate, Retry controls
-            ctrl_cols = st.columns(4)
+            # Clean ChatGPT/Gemini-style response action bar
+            existing_fb = feedback_map.get(msg.id)
+            up_label = "👍 ✓" if (existing_fb and existing_fb.rating == "helpful") else "👍"
+            dn_label = "👎 ✓" if (existing_fb and existing_fb.rating == "unhelpful") else "👎"
+
+            ctrl_cols = st.columns([1.2, 1.4, 0.8, 0.8, 1.1])
             if ctrl_cols[0].button("📋 Copy", key=f"copy_btn_{msg.id}", use_container_width=True):
                 cur_copy = st.session_state.get("copy_msg_id")
                 st.session_state["copy_msg_id"] = None if cur_copy == msg.id else msg.id
@@ -482,7 +466,17 @@ def render_chat_interface(
                         st.rerun()
                     except StudyCompanionError as exc:
                         st.error(str(exc))
-            if msg.status in {"failed", "stopped"}:
+
+            if msg.status != "failed":
+                if ctrl_cols[2].button(up_label, key=f"fb_up_{msg.id}", use_container_width=True, help="Helpful"):
+                    qa_service.rate_message(user.id, msg.id, "helpful", existing_fb.comment if existing_fb else "")
+                    st.toast("Thanks for the feedback!")
+                    st.rerun()
+                if ctrl_cols[3].button(dn_label, key=f"fb_dn_{msg.id}", use_container_width=True, help="Needs improvement"):
+                    qa_service.rate_message(user.id, msg.id, "unhelpful", existing_fb.comment if existing_fb else "")
+                    st.toast("Feedback recorded.")
+                    st.rerun()
+            else:
                 if ctrl_cols[2].button("🔁 Retry", key=f"retry_btn_{msg.id}", type="primary", use_container_width=True):
                     with st.spinner("Retrying..."):
                         try:
@@ -502,26 +496,31 @@ def render_chat_interface(
                         except StudyCompanionError as exc:
                             st.error(str(exc))
 
-            if st.session_state.get("copy_msg_id") == msg.id:
-                st.caption("Use the copy icon in the top-right corner of the box below:")
-                st.code(msg.content, language="markdown")
-
+            prior_user = next(
+                (m.content for m in reversed(visible_messages[:idx]) if m.role == "user"),
+                "ASTU AI Assistant Export",
+            )
             if msg.status != "failed":
-                prior_user = next(
-                    (m.content for m in reversed(visible_messages[:idx]) if m.role == "user"),
-                    "ASTU Study Answer",
-                )
-                existing_fb = feedback_map.get(msg.id)
-                fb_status = f" ({existing_fb.rating})" if existing_fb else ""
-                with st.expander(f"Actions, Feedback{fb_status} & Export", expanded=False):
-                    a1, a2, a3, a4 = st.columns(4)
-                    if a1.button("👍 Helpful", key=f"fb_up_{msg.id}", use_container_width=True):
-                        qa_service.rate_message(user.id, msg.id, "helpful", existing_fb.comment if existing_fb else "")
-                        st.rerun()
-                    if a2.button("👎 Unhelpful", key=f"fb_dn_{msg.id}", use_container_width=True):
-                        qa_service.rate_message(user.id, msg.id, "unhelpful", existing_fb.comment if existing_fb else "")
-                        st.rerun()
-                    if learning is not None and a3.button("🔖 Bookmark", key=f"bm_msg_{msg.id}", use_container_width=True):
+                with ctrl_cols[4].popover("⋯ More", use_container_width=True):
+                    md_bytes = export_as_markdown(prior_user[:90], msg.content, msg.sources)
+                    pdf_bytes = export_as_pdf(prior_user[:90], msg.content, msg.sources)
+                    st.download_button(
+                        "Export Markdown (.md)",
+                        data=md_bytes,
+                        file_name=f"answer_{msg.id[:8]}.md",
+                        mime="text/markdown",
+                        key=f"ans_md_{msg.id}",
+                        use_container_width=True,
+                    )
+                    st.download_button(
+                        "Export PDF (.pdf)",
+                        data=pdf_bytes,
+                        file_name=f"answer_{msg.id[:8]}.pdf",
+                        mime="application/pdf",
+                        key=f"ans_pdf_{msg.id}",
+                        use_container_width=True,
+                    )
+                    if learning is not None and st.button("Save Bookmark", key=f"bm_msg_{msg.id}", use_container_width=True):
                         learning.create_bookmark(
                             user_id=user.id,
                             title=prior_user[:90],
@@ -531,23 +530,12 @@ def render_chat_interface(
                             conversation_id=conversation_id,
                             sources=msg.sources,
                         )
-                        st.toast("Bookmarked answer!")
-                    if learning is not None and a4.button("🚩 Mark Difficult", key=f"dq_msg_{msg.id}", use_container_width=True):
-                        src_ref = msg.sources[0]["filename"] if msg.sources else ""
-                        learning.save_difficult_question(
-                            user_id=user.id,
-                            question=prior_user,
-                            reference_answer=msg.content[:1000],
-                            course_id=course_id,
-                            source_ref=src_ref,
-                        )
-                        st.toast("Saved to Difficult Questions!")
-
+                        st.toast("Saved to bookmarks.")
                     with st.form(f"fb_comment_form_{msg.id}"):
                         fb_comment = st.text_input(
-                            "Optional feedback comment",
+                            "Feedback note",
                             value=existing_fb.comment if existing_fb else "",
-                            placeholder="Was the answer clear or missing anything?",
+                            placeholder="Optional comment...",
                         )
                         fb_choice = st.radio(
                             "Rating",
@@ -555,118 +543,75 @@ def render_chat_interface(
                             index=0 if (not existing_fb or existing_fb.rating == "helpful") else 1,
                             horizontal=True,
                         )
-                        if st.form_submit_button("Save Feedback"):
+                        if st.form_submit_button("Save Feedback", use_container_width=True):
                             qa_service.rate_message(user.id, msg.id, fb_choice, fb_comment)
-                            st.success("Feedback saved privately.")
+                            st.success("Feedback saved.")
                             st.rerun()
 
-                    ex1, ex2 = st.columns(2)
-                    md_bytes = export_as_markdown(prior_user[:90], msg.content, msg.sources)
-                    pdf_bytes = export_as_pdf(prior_user[:90], msg.content, msg.sources)
-                    ex1.download_button(
-                        "Download Answer (.md)",
-                        data=md_bytes,
-                        file_name=f"answer_{msg.id[:8]}.md",
-                        mime="text/markdown",
-                        key=f"ans_md_{msg.id}",
-                        use_container_width=True,
-                    )
-                    ex2.download_button(
-                        "Download Answer (.pdf)",
-                        data=pdf_bytes,
-                        file_name=f"answer_{msg.id[:8]}.pdf",
-                        mime="application/pdf",
-                        key=f"ans_pdf_{msg.id}",
-                        use_container_width=True,
-                    )
+            if st.session_state.get("copy_msg_id") == msg.id:
+                st.caption("Click the copy button in the top-right corner:")
+                st.code(msg.content, language="markdown")
 
-                if idx == last_assistant_idx:
-                    b1, b2, b3, b4 = st.columns(4)
-                    if b1.button("Give an Example", key=f"act_ex_{msg.id}", use_container_width=True):
-                        with st.spinner("Generating example..."):
-                            _submit_question(
-                                user,
-                                qa_service,
-                                "Can you give a concrete example of this?",
-                                conversation_id,
-                                QueryOptions(
-                                    top_k=top_k,
-                                    answer_style=answer_style,
-                                    course_id=course_id,
-                                    document_ids=document_ids,
-                                    compare_documents=compare_documents,
-                                    follow_up_action="example",
-                                ),
-                                mode=assistant_mode,
-                            )
-                        st.rerun()
-                    if b2.button("Clarify / Simplify", key=f"act_clar_{msg.id}", use_container_width=True):
-                        with st.spinner("Clarifying..."):
-                            _submit_question(
-                                user,
-                                qa_service,
-                                "Can you clarify and explain that more simply?",
-                                conversation_id,
-                                QueryOptions(
-                                    top_k=top_k,
-                                    answer_style="simple",
-                                    course_id=course_id,
-                                    document_ids=document_ids,
-                                    compare_documents=compare_documents,
-                                    follow_up_action="clarify",
-                                ),
-                                mode=assistant_mode,
-                            )
-                        st.rerun()
-                    if b3.button("Exam Tips", key=f"act_exam_{msg.id}", use_container_width=True):
-                        with st.spinner("Extracting exam tips..."):
-                            _submit_question(
-                                user,
-                                qa_service,
-                                "What are the key exam points and distinctions for this topic?",
-                                conversation_id,
-                                QueryOptions(
-                                    top_k=top_k,
-                                    answer_style="exam_focused",
-                                    course_id=course_id,
-                                    document_ids=document_ids,
-                                    compare_documents=compare_documents,
-                                    follow_up_action="exam_tips",
-                                ),
-                                mode=assistant_mode,
-                            )
-                        st.rerun()
-                    if b4.button("Save to Study Notes", key=f"act_save_{msg.id}", use_container_width=True):
-                        first_doc_id = next(
-                            (s.get("document_id") for s in msg.sources if s.get("document_id")),
-                            None,
+            if msg.status != "failed" and idx == last_assistant_idx:
+                f1, f2, f3 = st.columns(3)
+                if f1.button("Give an example", key=f"act_ex_{msg.id}", use_container_width=True):
+                    with st.spinner("Generating example..."):
+                        _submit_question(
+                            user,
+                            qa_service,
+                            "Can you give a concrete example of this?",
+                            conversation_id,
+                            QueryOptions(
+                                top_k=top_k,
+                                answer_style=answer_style,
+                                course_id=course_id,
+                                document_ids=document_ids,
+                                compare_documents=compare_documents,
+                                follow_up_action="example",
+                            ),
+                            mode=assistant_mode,
                         )
-                        qa_service.save_study_note(
-                            user_id=user.id,
-                            title=prior_user[:90],
-                            content=msg.content,
-                            document_id=first_doc_id,
-                            conversation_id=conversation_id,
+                    st.rerun()
+                if f2.button("Explain more simply", key=f"act_clar_{msg.id}", use_container_width=True):
+                    with st.spinner("Simplifying..."):
+                        _submit_question(
+                            user,
+                            qa_service,
+                            "Can you clarify and explain that more simply?",
+                            conversation_id,
+                            QueryOptions(
+                                top_k=top_k,
+                                answer_style="simple",
+                                course_id=course_id,
+                                document_ids=document_ids,
+                                compare_documents=compare_documents,
+                                follow_up_action="clarify",
+                            ),
+                            mode=assistant_mode,
                         )
-                        st.success("Saved to Study Notes!")
+                    st.rerun()
+                if f3.button("Key takeaways", key=f"act_exam_{msg.id}", use_container_width=True):
+                    with st.spinner("Summarizing key takeaways..."):
+                        _submit_question(
+                            user,
+                            qa_service,
+                            "What are the key takeaways and distinctions for this topic?",
+                            conversation_id,
+                            QueryOptions(
+                                top_k=top_k,
+                                answer_style="exam_focused",
+                                course_id=course_id,
+                                document_ids=document_ids,
+                                compare_documents=compare_documents,
+                                follow_up_action="exam_tips",
+                            ),
+                            mode=assistant_mode,
+                        )
+                    st.rerun()
 
-    _render_attachment_tray(
-        user=user,
-        qa_service=qa_service,
-        materials=materials,
-        conversation_id=conversation_id,
-        course_id=course_id,
-    )
-    _render_chat_tools_bar(
-        user=user,
-        qa_service=qa_service,
-        conversation_id=conversation_id,
-        course_id=course_id,
-        document_ids=document_ids,
-    )
-
+    # Unified multiline composer with Shift+Enter newline, Enter to send, and inline multi-file upload
     chat_val = st.chat_input(
-        "Message ASTU Study Companion (or attach study files)...",
+        "Message ASTU AI Assistant (or attach PDF, DOCX, PPTX, TXT, MD, CSV, XLSX)...",
         accept_file="multiple",
         file_type=UPLOAD_EXTENSIONS,
         max_upload_size=max(1, int(materials.config.max_upload_size_bytes / (1024 * 1024))),
@@ -681,23 +626,15 @@ def render_chat_interface(
         cleaned_prompt = (chat_val.text or "").strip()
         inline_files = list(getattr(chat_val, "files", None) or [])
 
-    staged_files = list(st.session_state.get("staged_chat_files") or [])
-    if any(item.get("error") for item in staged_files):
-        st.error("Please remove invalid staged attachments before sending.")
-        return
-
     files_to_process: list[tuple[str | None, bytes, str | None]] = [
-        (item["name"], item["bytes"], item.get("type"))
-        for item in staged_files
+        (uf.name, uf.getvalue(), getattr(uf, "type", None)) for uf in inline_files
     ]
-    for uf in inline_files:
-        files_to_process.append((uf.name, uf.getvalue(), getattr(uf, "type", None)))
 
     if not cleaned_prompt and not files_to_process:
         st.warning("Please enter a message or attach a file.")
         return
     if not cleaned_prompt and files_to_process:
-        cleaned_prompt = "Summarize and analyze the attached study file(s)."
+        cleaned_prompt = "Summarize and analyze the attached file(s)."
 
     attached_meta: list[dict[str, Any]] = []
     if files_to_process:
@@ -709,8 +646,7 @@ def render_chat_interface(
                 conversation_id=conversation_id,
                 course_id=course_id,
             )
-            progress.progress(100, text=f"Processed {len(attached_meta)} attachment(s).")
-            st.session_state["staged_chat_files"] = []
+            progress.progress(100, text=f"Indexed {len(attached_meta)} attachment(s).")
         except StudyCompanionError as exc:
             progress.empty()
             st.error(f"Attachment error: {exc}")
@@ -734,6 +670,18 @@ def render_chat_interface(
             st.markdown(cleaned_prompt)
         with st.chat_message("assistant"):
             try:
+                status_box = (
+                    st.status("✦ ASTU AI Assistant is analyzing your request...", expanded=False)
+                    if assistant_mode != "general"
+                    else None
+                )
+                tool_logs: list[str] = []
+
+                def _on_tool_status(msg_txt: str) -> None:
+                    tool_logs.append(msg_txt)
+                    if status_box is not None:
+                        status_box.write(msg_txt)
+
                 conv, token_stream, _, _, summary, _ = qa_service.ask_question_stream(
                     user_id=user.id,
                     question=cleaned_prompt,
@@ -742,7 +690,15 @@ def render_chat_interface(
                     mode=assistant_mode,
                     attachments=attached_meta or None,
                     request_id=uuid.uuid4().hex,
+                    on_tool_status=_on_tool_status,
                 )
+                if status_box is not None:
+                    label = (
+                        f"✦ Completed ({len([l for l in tool_logs if 'Running' in l])} tool call(s))"
+                        if tool_logs
+                        else "✦ Ready"
+                    )
+                    status_box.update(label=label, state="complete", expanded=False)
                 if st.button("⏹ Stop Generating", key=f"stop_gen_{conv.id}"):
                     qa_service.request_stop(user.id, conv.id)
                 st.write_stream(token_stream)
@@ -755,7 +711,7 @@ def render_chat_interface(
                 st.error(f"Unable to answer right now: {exc}")
         st.rerun()
 
-    with st.spinner("Thinking and retrieving relevant context..."):
+    with st.spinner("✦ ASTU AI Assistant is thinking..."):
         _submit_question(
             user=user,
             qa_service=qa_service,

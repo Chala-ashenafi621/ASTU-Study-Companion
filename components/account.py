@@ -17,8 +17,26 @@ def render_account_page(
     auth_service: AuthService,
     materials: MaterialService,
 ) -> User:
-    """Render user profile editing, password change, quota usage, and permanent account deletion."""
-    st.subheader("Account & Profile Settings")
+    """Render Settings, Appearance, profile editing, password change, quota usage, and account deletion."""
+    h_l, h_r = st.columns([4, 1.2])
+    h_l.subheader("Settings & Account")
+    if h_r.button("← Back to Chat", key="settings_back_to_chat", use_container_width=True):
+        st.session_state["nav_page"] = "Chat"
+        st.rerun()
+
+    theme_options = ["auto", "light", "dark"]
+    curr_theme = st.session_state.get("ui_theme_mode", "auto")
+    theme_idx = theme_options.index(curr_theme) if curr_theme in theme_options else 0
+    picked_theme = st.selectbox(
+        "Appearance",
+        options=theme_options,
+        index=theme_idx,
+        format_func=lambda m: {"auto": "Auto (System / Streamlit Theme)", "light": "Light", "dark": "Dark"}[m],
+        key="settings_theme_select",
+    )
+    if picked_theme != curr_theme:
+        st.session_state["ui_theme_mode"] = picked_theme
+        st.rerun()
 
     docs = materials.list_documents(user.id)
     courses = materials.list_courses(user.id)
@@ -36,7 +54,7 @@ def render_account_page(
     c3.metric("Storage Used", f"{format_file_size(total_size)} / {format_file_size(max_storage)}")
     c4.metric("AI Requests (1h)", f"{user.ai_calls_used} / {max_ai}")
     if failed_count:
-        st.warning(f"{failed_count} document(s) failed processing. Open Study Materials to inspect or reprocess.")
+        st.warning(f"{failed_count} document(s) failed processing. Open Knowledge Base to inspect or reprocess.")
     st.caption(f"Vector chunks in isolated workspace: {chunk_count} | Account role: `{user.role}`")
     tok_stats = get_token_usage_stats()
     st.caption(

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from google.genai import types
 from llama_index.core import Settings
+from llama_index.core.llms.mock import MockLLM
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
 from llama_index.llms.google_genai import GoogleGenAI
@@ -21,6 +22,7 @@ logger = logging.getLogger(f"{APP_LOGGER_NAME}.models")
 
 _MODEL_LOCK = threading.RLock()
 _CACHED_FAST_LLM: tuple[str, object] | None = None
+_CACHED_AGENT_LLM: tuple[str, object] | None = None
 
 
 @dataclass
@@ -98,7 +100,7 @@ def create_splitter(config: AppConfig) -> SentenceSplitter:
 
 def configure_models(config: AppConfig) -> SentenceSplitter:
     """Configure LlamaIndex global Settings for Gemini LLM, batched embeddings, and SentenceSplitter."""
-    global _CACHED_FAST_LLM
+    global _CACHED_FAST_LLM, _CACHED_AGENT_LLM
     logger.info(
         "Configuring Gemini models (llm=%s, embed=%s, batch=%d, chunk_size=%d, chunk_overlap=%d).",
         config.llm_model,
@@ -131,20 +133,53 @@ def configure_models(config: AppConfig) -> SentenceSplitter:
         )
         with _MODEL_LOCK:
             _CACHED_FAST_LLM = None
+            _CACHED_AGENT_LLM = None
     except Exception as exc:
         raise StudyCompanionError(format_friendly_api_error(exc, config.api_key)) from exc
 
     return splitter
 
 
+def _get_configured_settings_llm():
+    """Return Settings.llm only if explicitly configured, avoiding LlamaIndex's OpenAI fallback."""
+    if getattr(Settings, "_llm", None) is None:
+        return None
+    return Settings.llm
+
+
+def get_agent_llm(config: AppConfig):
+    """Return a reusable Gemini LLM client suitable for LlamaIndex agent tool calling."""
+    global _CACHED_AGENT_LLM
+    primary = _get_configured_settings_llm()
+    if primary is not None and (
+        isinstance(primary, MockLLM)
+        or "Mock" in type(primary).__name__
+        or not isinstance(primary, GoogleGenAI)
+    ):
+        return primary
+
+    with _MODEL_LOCK:
+        if _CACHED_AGENT_LLM is not None and _CACHED_AGENT_LLM[0] == config.llm_model:
+            return _CACHED_AGENT_LLM[1]
+        http_opts = types.HttpOptions(timeout=max(5000, config.llm_timeout_seconds * 1000))
+        client = GoogleGenAI(
+            model=config.llm_model,
+            api_key=config.api_key,
+            max_retries=3,
+            http_options=http_opts,
+        )
+        _CACHED_AGENT_LLM = (config.llm_model, client)
+        return client
+
+
 def get_fast_llm(config: AppConfig):
     """Return a lightweight reusable LLM client for query condensing/short tasks, falling back to Settings.llm."""
     global _CACHED_FAST_LLM
-    primary = getattr(Settings, "llm", None)
+    primary = _get_configured_settings_llm()
     fast_name = (config.fast_llm_model or "").strip()
     if not fast_name or fast_name == config.llm_model:
         return primary
-    if primary is not None and "Mock" in type(primary).__name__:
+    if primary is not None and (isinstance(primary, MockLLM) or "Mock" in type(primary).__name__):
         return primary
 
     with _MODEL_LOCK:

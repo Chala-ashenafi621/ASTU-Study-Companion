@@ -1,5 +1,5 @@
 """
-ASTU Study Companion — Single Main Entry Point (Streamlit Monolith).
+ASTU AI Assistant — Single Main Entry Point (Streamlit Monolith).
 
 Run locally with:
     streamlit run app.py
@@ -22,12 +22,8 @@ from components import (
     render_admin_page,
     render_auth_gate,
     render_chat_interface,
-    render_dashboard_page,
-    render_header,
-    render_learning_hub_page,
     render_materials_page,
     render_sidebar,
-    render_study_tools_page,
 )
 from services import LearningService, MaterialService, QAService, StudyToolsService
 from storage import Database
@@ -37,14 +33,14 @@ from utils.logging_utils import APP_LOGGER_NAME, setup_logging
 logger = logging.getLogger(f"{APP_LOGGER_NAME}.app")
 
 st.set_page_config(
-    page_title="ASTU Study Companion",
-    page_icon="🎓",
+    page_title="ASTU AI Assistant",
+    page_icon="✦",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 
-@st.cache_resource(show_spinner="Initializing ASTU Study Companion...")
+@st.cache_resource(show_spinner="Initializing ASTU AI Assistant...")
 def get_services() -> tuple[AuthService, MaterialService, QAService, StudyToolsService, LearningService]:
     """Initialize settings, SQLite database, Gemini models, and application services."""
     settings = config.load_settings()
@@ -60,8 +56,7 @@ def get_services() -> tuple[AuthService, MaterialService, QAService, StudyToolsS
 
 
 def main() -> None:
-    apply_custom_styles()
-    render_header()
+    apply_custom_styles(st.session_state.get("ui_theme_mode", "auto"))
 
     try:
         auth_service, materials, qa_service, study_tools, learning = get_services()
@@ -77,7 +72,7 @@ def main() -> None:
         return
     except Exception as exc:
         setup_logging(os.getenv("LOG_LEVEL", "INFO"))
-        logger.exception("Unhandled startup failure while initializing ASTU Study Companion.")
+        logger.exception("Unhandled startup failure while initializing ASTU AI Assistant.")
         safe_detail = redact_api_key(str(exc), os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
         st.error(
             f"Startup Error ({type(exc).__name__}): {safe_detail}. "
@@ -100,17 +95,11 @@ def main() -> None:
         default_top_k=materials.config.similarity_top_k,
     )
 
-    if sidebar_state.active_page == "Dashboard":
-        render_dashboard_page(user=user, learning=learning)
-    elif sidebar_state.active_page == "Study Materials":
+    if sidebar_state.active_page == "Knowledge Base":
         render_materials_page(user=user, materials=materials)
-    elif sidebar_state.active_page == "Study Tools":
-        render_study_tools_page(user=user, materials=materials, tools=study_tools, learning=learning)
-    elif sidebar_state.active_page == "Bookmarks & Progress":
-        render_learning_hub_page(user=user, materials=materials, learning=learning)
-    elif sidebar_state.active_page == "Account & Profile":
+    elif sidebar_state.active_page == "Settings":
         render_account_page(user=user, auth_service=auth_service, materials=materials)
-    elif sidebar_state.active_page == "Admin Panel":
+    elif sidebar_state.active_page == "Admin":
         render_admin_page(user=user, auth_service=auth_service)
     else:
         render_chat_interface(

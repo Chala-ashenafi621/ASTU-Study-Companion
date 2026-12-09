@@ -113,7 +113,7 @@ def test_app_requires_auth_and_runs_isolated_chat(monkeypatch, tmp_path: Path):
     assert len(at.chat_input) == 0
 
 
-def test_app_navigation_dashboard_study_tools_and_admin_hidden_for_students(monkeypatch, tmp_path: Path):
+def test_app_navigation_chat_knowledge_settings_and_admin_hidden_for_students(monkeypatch, tmp_path: Path):
     st.cache_resource.clear()
 
     fake_cfg = AppConfig(
@@ -151,13 +151,34 @@ def test_app_navigation_dashboard_study_tools_and_admin_hidden_for_students(monk
     [b for b in at.button if b.label == "Sign In"][0].click().run()
     assert not at.exception
 
-    nav_radio = [r for r in at.sidebar.radio if r.label == "Workspace"][0]
-    assert "Admin Panel" not in nav_radio.options
+    # Opens directly into AI chat with welcome greeting and no Study Hub portal radio
+    assert len(at.chat_input) == 1
+    assert any("What can I help you understand today?" in m.value for m in at.markdown)
+    assert not any(r.label == "Workspace" for r in at.sidebar.radio)
+    assert not any(b.key == "nav_admin_btn" for b in at.sidebar.button)
 
-    for page_name in ("Dashboard", "Study Materials", "Study Tools", "Bookmarks & Progress", "Account & Profile"):
-        nav_radio = [r for r in at.sidebar.radio if r.label == "Workspace"][0]
-        at = nav_radio.set_value(page_name).run()
-        assert not at.exception
+    # Open Knowledge Base from sidebar and return to Chat
+    at = [b for b in at.sidebar.button if b.key == "nav_kb_btn"][0].click().run()
+    assert not at.exception
+    assert any("Knowledge Base" in s.value for s in at.subheader)
+    at = [b for b in at.button if b.key == "kb_back_to_chat"][0].click().run()
+    assert not at.exception
+    assert len(at.chat_input) == 1
+
+    # Open Settings from sidebar, switch theme mode, and return to Chat
+    at = [b for b in at.sidebar.button if b.key == "nav_settings_btn"][0].click().run()
+    assert not at.exception
+    assert any("Settings & Account" in s.value for s in at.subheader)
+    theme_sb = [sb for sb in at.sidebar.selectbox if sb.key == "settings_theme_select"] or [
+        sb for sb in at.selectbox if sb.key == "settings_theme_select"
+    ]
+    assert theme_sb
+    at = theme_sb[0].set_value("dark").run()
+    assert not at.exception
+    at = [b for b in at.button if b.key == "settings_back_to_chat"][0].click().run()
+    assert not at.exception
+    assert len(at.chat_input) == 1
+    db.close()
 
 
 def test_app_general_ai_chat_works_without_uploaded_documents(monkeypatch, tmp_path: Path):
@@ -443,4 +464,17 @@ def test_app_renders_sidebar_with_uploaded_materials_and_courses(monkeypatch, tm
     at = scope_radio.set_value("Selected document(s)").run()
     assert not at.exception
     assert any(ms.key == "qa_scope_docs" for ms in at.sidebar.multiselect)
+
+    # Knowledge popover in chat header lists indexed docs and feedback/copy buttons work on assistant reply
+    assert any("Manage" in b.label or "Knowledge Base" in b.label for b in at.button)
+    at = at.chat_input[0].set_value("What do binary search trees maintain?").run()
+    assert not at.exception
+    fb_up_btns = [b for b in at.button if b.key and b.key.startswith("fb_up_")]
+    copy_btns = [b for b in at.button if b.key and b.key.startswith("copy_btn_")]
+    assert fb_up_btns and copy_btns
+    at = fb_up_btns[0].click().run()
+    assert not at.exception
+    at = [b for b in at.button if b.key and b.key.startswith("copy_btn_")][0].click().run()
+    assert not at.exception
+    assert len(at.code) >= 1
     db.close()

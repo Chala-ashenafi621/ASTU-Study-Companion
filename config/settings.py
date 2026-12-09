@@ -19,7 +19,7 @@ SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".txt", ".md", ".pptx", ".csv", ".xlsx"
 
 @dataclass(frozen=True)
 class AppConfig:
-    """Validated runtime configuration for ASTU Study Companion."""
+    """Validated runtime configuration for ASTU AI Assistant."""
 
     api_key: str = field(repr=False)
     data_dir: Path

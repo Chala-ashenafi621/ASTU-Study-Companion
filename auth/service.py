@@ -398,7 +398,7 @@ class AuthService:
         """Deliver a password reset token via SMTP when configured, or a restricted local outbox file."""
         if self.config.smtp_host:
             msg = EmailMessage()
-            msg["Subject"] = "ASTU Study Companion — Password Reset Code"
+            msg["Subject"] = "ASTU AI Assistant — Password Reset Code"
             msg["From"] = self.config.smtp_from or self.config.smtp_user or "noreply@astu-companion.local"
             msg["To"] = recipient_email
             msg.set_content(
@@ -425,7 +425,7 @@ class AuthService:
         outbox_file = outbox_dir / f"reset_{safe_slug}_{uuid.uuid4().hex[:8]}.json"
         payload = {
             "to": recipient_email,
-            "subject": "ASTU Study Companion Password Reset",
+            "subject": "ASTU AI Assistant Password Reset",
             "reset_token": raw_token,
             "expires_at": expires_at,
         }

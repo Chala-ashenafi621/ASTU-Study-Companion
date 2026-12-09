@@ -1,4 +1,4 @@
-"""Sidebar navigation, user session controls, conversation search/organization, and assistant mode controls."""
+"""ChatGPT/Gemini-inspired sidebar with New Chat, conversation history, knowledge scope, and settings."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def _cached_sidebar_summary(
 
 @dataclass(frozen=True)
 class SidebarState:
-    """User selections returned from the sidebar for the active page and assistant query."""
+    """User selections returned from the sidebar for the active view and assistant query."""
 
     active_page: str
     active_conversation_id: str | None
@@ -61,75 +61,41 @@ def render_sidebar(
     qa_service: QAService,
     default_top_k: int,
 ) -> SidebarState:
-    """Render authenticated user sidebar controls and return active view + assistant options."""
+    """Render minimalist AI-assistant sidebar and return active view + assistant options."""
     with st.sidebar:
-        role_tag = " · Admin" if user.role == "admin" else ""
-        st.markdown(f"**{user.name}**{role_tag}")
-        st.caption(user.email + (f" · {user.department}" if user.department else ""))
-        if st.button("Sign Out", use_container_width=True):
-            auth_service.logout_session(st.session_state.get("auth_session_token"))
-            st.query_params.pop("chat", None)
-            for key in (
-                "auth_session_token",
-                "active_conversation_id",
-                "new_chat_mode",
-                "last_upload_notices",
-                "inspected_citation",
-                "preview_doc_id",
-                "edit_doc_id",
-                "confirm_delete_conv_id",
-                "staged_chat_files",
-                "editing_msg_id",
-                "copy_msg_id",
-            ):
-                st.session_state.pop(key, None)
-            st.rerun()
-
-        st.divider()
-        pages = [
-            "Study Chat",
-            "Dashboard",
-            "Study Materials",
-            "Study Tools",
-            "Bookmarks & Progress",
-            "Account & Profile",
-        ]
-        if user.role == "admin":
-            pages.append("Admin Panel")
-
-        default_page = st.session_state.get("nav_page", "Study Chat")
-        page_idx = pages.index(default_page) if default_page in pages else 0
-        active_page = st.radio("Workspace", options=pages, index=page_idx, key="nav_page_radio")
-        st.session_state["nav_page"] = active_page
-
-        summary = _cached_sidebar_summary(
-            materials, user.id, get_user_data_version(user.id)
+        st.markdown(
+            '<div class="brand-lockup" aria-label="ASTU AI Assistant">'
+            '<div class="brand-mark">✦</div>'
+            '<div class="brand-text-wrap">'
+            '<span class="brand-title">ASTU AI Assistant</span>'
+            f'<span class="brand-subtitle">Gemini · {materials.config.llm_model}</span>'
+            "</div></div>",
+            unsafe_allow_html=True,
         )
-        total_docs = int(summary["total_docs"])
-        indexed_docs = list(summary["indexed_docs"])
-        courses = list(summary["courses"])
-        chunk_count = int(summary["chunk_count"])
 
-        if indexed_docs:
-            st.success(f"{len(indexed_docs)}/{total_docs} indexed · {chunk_count} chunks")
-        elif total_docs:
-            st.warning(f"{total_docs} file(s) uploaded, 0 indexed yet.")
-        else:
-            st.info("Ready for General AI chat, or upload files for grounded study Q&A.")
-
-        st.divider()
-        st.subheader("Conversations")
-        if st.button("+ New Chat", type="primary", use_container_width=True):
+        if st.button("+ New Chat", type="primary", use_container_width=True, key="new_chat_btn"):
             st.session_state["active_conversation_id"] = None
             st.session_state["new_chat_mode"] = True
-            st.session_state["nav_page"] = "Study Chat"
+            st.session_state["nav_page"] = "Chat"
             st.query_params.pop("chat", None)
-            for k in ("inspected_citation", "editing_msg_id", "copy_msg_id", "confirm_delete_conv_id", "show_rename_conv"):
+            for k in (
+                "inspected_citation",
+                "editing_msg_id",
+                "copy_msg_id",
+                "confirm_delete_conv_id",
+                "show_rename_conv",
+            ):
                 st.session_state.pop(k, None)
             st.rerun()
 
-        search_q = st.text_input("Search conversations", placeholder="Search title or messages...", key="conv_search_q")
-        show_archived = st.checkbox("Include archived", value=False, key="conv_show_archived")
+        # Search and filter conversations
+        search_q = st.text_input(
+            "Search conversations",
+            placeholder="Search chats...",
+            label_visibility="collapsed",
+            key="conv_search_q",
+        )
+        show_archived = st.checkbox("Show archived", value=False, key="conv_show_archived")
 
         try:
             search_hits = qa_service.search_conversations(user.id, search_q, include_archived=show_archived)
@@ -142,7 +108,7 @@ def render_sidebar(
         if total_convs > page_size_conv:
             total_conv_pages = (total_convs + page_size_conv - 1) // page_size_conv
             conv_page = st.number_input(
-                f"Conversation page (1-{total_conv_pages})",
+                f"Page (1-{total_conv_pages})",
                 min_value=1,
                 max_value=total_conv_pages,
                 value=1,
@@ -171,7 +137,6 @@ def render_sidebar(
                         st.query_params.pop("chat", None)
                         active_conv_id = None
             if active_conv_id not in conv_ids:
-                # Preserve explicit archived selection if still owned by user; otherwise pick latest
                 if active_conv_id:
                     try:
                         qa_service.get_conversation(user.id, active_conv_id)
@@ -184,39 +149,6 @@ def render_sidebar(
             active_conv_id = None
             st.session_state["active_conversation_id"] = None
 
-        with st.expander("New Chat Options", expanded=False):
-            with st.form("new_conv_form", clear_on_submit=True):
-                new_conv_title = st.text_input("Custom title (optional)", placeholder="e.g., Graph Theory Review")
-                course_opts = [""] + [c["id"] for c in courses]
-                course_names = {c["id"]: c["name"] for c in courses}
-                new_conv_course = st.selectbox(
-                    "Course (optional)",
-                    options=course_opts,
-                    format_func=lambda cid: "General" if not cid else course_names[cid],
-                )
-                new_conv_mode = st.selectbox(
-                    "Default mode",
-                    options=["auto", "general", "study_materials"],
-                    format_func=lambda m: {
-                        "auto": "Auto (Smart)",
-                        "general": "General AI",
-                        "study_materials": "Study Materials Only",
-                    }[m],
-                )
-                if st.form_submit_button("Create Custom Chat", use_container_width=True):
-                    created = qa_service.create_conversation(
-                        user.id,
-                        title=new_conv_title.strip() or "New Chat",
-                        course_id=new_conv_course or None,
-                        default_mode=new_conv_mode,
-                    )
-                    st.session_state["active_conversation_id"] = created.id
-                    st.session_state["new_chat_mode"] = False
-                    st.session_state["nav_page"] = "Study Chat"
-                    st.query_params["chat"] = created.id
-                    st.session_state.pop("inspected_citation", None)
-                    st.rerun()
-
         if conversations:
             conv_map = {c.id: c for c in conversations}
             grouped_convs = group_conversations_by_date(conversations)
@@ -224,10 +156,10 @@ def render_sidebar(
                 st.caption(f"**{group_label}**")
                 for conv in group_items:
                     is_selected = conv.id == active_conv_id
-                    prefix = "📦 " if conv.is_archived else ("▸ " if is_selected else "💬 ")
+                    prefix = "📦 " if conv.is_archived else ("▸ " if is_selected else "")
                     display_title = f"{prefix}{conv.title}"
-                    if len(display_title) > 36:
-                        display_title = display_title[:33] + "..."
+                    if len(display_title) > 34:
+                        display_title = display_title[:31] + "..."
                     if st.button(
                         display_title,
                         key=f"conv_item_{conv.id}",
@@ -237,7 +169,7 @@ def render_sidebar(
                     ):
                         st.session_state["active_conversation_id"] = conv.id
                         st.session_state["new_chat_mode"] = False
-                        st.session_state["nav_page"] = "Study Chat"
+                        st.session_state["nav_page"] = "Chat"
                         st.query_params["chat"] = conv.id
                         for k in ("inspected_citation", "confirm_delete_conv_id", "editing_msg_id", "show_rename_conv"):
                             st.session_state.pop(k, None)
@@ -261,9 +193,9 @@ def render_sidebar(
                         st.session_state["confirm_delete_conv_id"] = selected_conv
 
                 if st.session_state.get("confirm_delete_conv_id") == selected_conv:
-                    st.warning(f"Permanently delete '{conv_map[selected_conv].title}'?")
+                    st.warning(f"Delete '{conv_map[selected_conv].title}'?")
                     c_yes, c_no = st.columns(2)
-                    if c_yes.button("Confirm Delete", key="confirm_del_conv_yes", type="primary", use_container_width=True):
+                    if c_yes.button("Confirm", key="confirm_del_conv_yes", type="primary", use_container_width=True):
                         qa_service.delete_conversation(user.id, selected_conv)
                         st.session_state["active_conversation_id"] = None
                         st.session_state["new_chat_mode"] = False
@@ -286,91 +218,175 @@ def render_sidebar(
                             except StudyCompanionError as exc:
                                 st.error(str(exc))
         elif search_q.strip():
-            st.caption("No conversations matched your search.")
+            st.caption("No chats matched your search.")
         else:
-            st.caption("No saved conversations yet. Send a message to start one.")
+            st.caption("No conversations yet. Start asking below.")
 
         st.divider()
-        st.subheader("Assistant Mode & Scope")
-        assistant_mode = st.radio(
-            "Assistant mode",
-            options=["auto", "general", "study_materials"],
-            format_func=lambda m: {
-                "auto": "Auto (Study + General)",
-                "general": "General AI Chat",
-                "study_materials": "Study Materials Only",
-            }[m],
-            key="qa_assistant_mode",
+
+        # Knowledge Base summary & access
+        summary = _cached_sidebar_summary(
+            materials, user.id, get_user_data_version(user.id)
         )
+        total_docs = int(summary["total_docs"])
+        indexed_docs = list(summary["indexed_docs"])
+        courses = list(summary["courses"])
+        chunk_count = int(summary["chunk_count"])
 
-        selected_course_id: str | None = None
-        selected_doc_ids: list[str] | None = None
-        compare_documents = False
-        if assistant_mode != "general":
-            scope_mode = st.radio(
-                "Knowledge source",
-                options=["All my materials", "By course", "Selected document(s)"],
-                key="qa_scope_mode",
-            )
-            if scope_mode == "By course":
-                if courses:
-                    course_map = {c["id"]: c["name"] for c in courses}
-                    selected_course_id = st.selectbox(
-                        "Course",
-                        options=[c["id"] for c in courses],
-                        format_func=lambda cid: course_map[cid],
-                        key="qa_scope_course",
-                    )
-                else:
-                    st.caption("No courses created yet.")
-            elif scope_mode == "Selected document(s)":
-                if indexed_docs:
-                    doc_map = {d["id"]: d["original_filename"] for d in indexed_docs}
-                    picked = st.multiselect(
-                        "Choose document(s)",
-                        options=list(doc_map.keys()),
-                        default=list(doc_map.keys())[:2],
-                        format_func=lambda did: doc_map[did],
-                        key="qa_scope_docs",
-                    )
-                    selected_doc_ids = picked
-                else:
-                    st.caption("No indexed documents available yet.")
+        if indexed_docs:
+            st.success(f"{len(indexed_docs)}/{total_docs} indexed · {chunk_count} chunks")
+        elif total_docs:
+            st.warning(f"{total_docs} file(s) uploaded, 0 indexed yet.")
+        else:
+            st.caption("Knowledge Base: no documents uploaded yet.")
 
-            compare_documents = st.checkbox(
-                "Compare concepts across multiple documents",
-                value=bool(selected_doc_ids and len(selected_doc_ids) >= 2),
-                help="Balances retrieval across multiple documents and compares similarities/differences.",
-                key="qa_compare_docs",
+        # Assistant behavior & retrieval scope (collapsed by default for clean ChatGPT/Gemini look)
+        with st.expander("Assistant & Knowledge Scope", expanded=False):
+            assistant_mode = st.radio(
+                "Assistant mode",
+                options=["auto", "general", "study_materials"],
+                format_func=lambda m: {
+                    "auto": "AI Agent (Auto + Tools)",
+                    "general": "General AI Chat",
+                    "study_materials": "Knowledge Base Only",
+                }[m],
+                key="qa_assistant_mode",
             )
 
-        style_keys = list(ANSWER_STYLES.keys())
-        pref = user.preferred_answer_style if user.preferred_answer_style in style_keys else DEFAULT_ANSWER_STYLE
-        answer_style = st.selectbox(
-            "Answer style",
-            options=style_keys,
-            index=style_keys.index(pref),
-            format_func=lambda k: ANSWER_STYLES[k][0],
-            key="qa_answer_style",
-        )
+            selected_course_id: str | None = None
+            selected_doc_ids: list[str] | None = None
+            compare_documents = False
+            if assistant_mode != "general":
+                scope_mode = st.radio(
+                    "Knowledge source",
+                    options=["All my materials", "By course", "Selected document(s)"],
+                    key="qa_scope_mode",
+                )
+                if scope_mode == "By course":
+                    if courses:
+                        course_map = {c["id"]: c["name"] for c in courses}
+                        selected_course_id = st.selectbox(
+                            "Course",
+                            options=[c["id"] for c in courses],
+                            format_func=lambda cid: course_map[cid],
+                            key="qa_scope_course",
+                        )
+                    else:
+                        st.caption("No courses created yet.")
+                elif scope_mode == "Selected document(s)":
+                    if indexed_docs:
+                        doc_map = {d["id"]: d["original_filename"] for d in indexed_docs}
+                        picked = st.multiselect(
+                            "Choose document(s)",
+                            options=list(doc_map.keys()),
+                            default=list(doc_map.keys())[:2],
+                            format_func=lambda did: doc_map[did],
+                            key="qa_scope_docs",
+                        )
+                        selected_doc_ids = picked
+                    else:
+                        st.caption("No indexed documents available yet.")
 
-        top_k = st.slider(
-            "Retrieved chunks (top_k)",
-            min_value=1,
-            max_value=10,
-            value=min(max(default_top_k, 1), 10),
-            help="Controls how many top-matching document chunks are retrieved in study-material mode.",
-        )
+                compare_documents = st.checkbox(
+                    "Compare across documents",
+                    value=bool(selected_doc_ids and len(selected_doc_ids) >= 2),
+                    help="Balances retrieval across multiple documents.",
+                    key="qa_compare_docs",
+                )
 
-        stream_responses = st.checkbox(
-            "Stream response tokens",
-            value=True,
-            help="Stream live tokens from Gemini (uncheck to use instant response caching for repeated queries).",
-        )
+            style_keys = list(ANSWER_STYLES.keys())
+            pref = user.preferred_answer_style if user.preferred_answer_style in style_keys else DEFAULT_ANSWER_STYLE
+            answer_style = st.selectbox(
+                "Response style",
+                options=style_keys,
+                index=style_keys.index(pref),
+                format_func=lambda k: ANSWER_STYLES[k][0],
+                key="qa_answer_style",
+            )
 
-        st.caption(
-            f"Provider: `Gemini` | Model: `{materials.config.llm_model}`"
-        )
+            top_k = st.slider(
+                "Retrieved chunks (top_k)",
+                min_value=1,
+                max_value=10,
+                value=min(max(default_top_k, 1), 10),
+                help="Top-matching excerpts retrieved during knowledge search.",
+            )
+
+            stream_responses = st.checkbox(
+                "Stream responses",
+                value=True,
+                help="Stream live tokens from Gemini (uncheck to enable cached fast replies).",
+            )
+
+        st.divider()
+
+        # Minimal view navigation: Chat (default), Knowledge Base, Settings (+ Admin for admins)
+        active_page = st.session_state.get("nav_page", "Chat")
+        valid_pages = {"Chat", "Knowledge Base", "Settings"}
+        if user.role == "admin":
+            valid_pages.add("Admin")
+        if active_page not in valid_pages:
+            active_page = "Chat"
+            st.session_state["nav_page"] = "Chat"
+
+        nav_col1, nav_col2 = st.columns(2)
+        if nav_col1.button(
+            "📚 Knowledge",
+            key="nav_kb_btn",
+            type="primary" if active_page == "Knowledge Base" else "secondary",
+            use_container_width=True,
+            help="Manage uploaded documents and courses",
+        ):
+            st.session_state["nav_page"] = "Chat" if active_page == "Knowledge Base" else "Knowledge Base"
+            st.rerun()
+        if nav_col2.button(
+            "⚙️ Settings",
+            key="nav_settings_btn",
+            type="primary" if active_page == "Settings" else "secondary",
+            use_container_width=True,
+            help="Appearance, profile, quotas, and security",
+        ):
+            st.session_state["nav_page"] = "Chat" if active_page == "Settings" else "Settings"
+            st.rerun()
+
+        if active_page != "Chat":
+            if st.button("💬 Back to Chat", key="nav_chat_btn", use_container_width=True):
+                st.session_state["nav_page"] = "Chat"
+                st.rerun()
+
+        if user.role == "admin":
+            if st.button(
+                "🛡️ Admin Console",
+                key="nav_admin_btn",
+                type="primary" if active_page == "Admin" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["nav_page"] = "Chat" if active_page == "Admin" else "Admin"
+                st.rerun()
+
+        st.divider()
+        role_tag = " · Admin" if user.role == "admin" else ""
+        st.markdown(f"**{user.name}**{role_tag}")
+        st.caption(user.email + (f" · {user.department}" if user.department else ""))
+        if st.button("Sign Out", use_container_width=True):
+            auth_service.logout_session(st.session_state.get("auth_session_token"))
+            st.query_params.pop("chat", None)
+            for key in (
+                "auth_session_token",
+                "active_conversation_id",
+                "new_chat_mode",
+                "nav_page",
+                "last_upload_notices",
+                "inspected_citation",
+                "preview_doc_id",
+                "edit_doc_id",
+                "confirm_delete_conv_id",
+                "staged_chat_files",
+                "editing_msg_id",
+                "copy_msg_id",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
 
     return SidebarState(
         active_page=active_page,

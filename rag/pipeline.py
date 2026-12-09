@@ -75,7 +75,7 @@ class RetrievedChunk:
 
 @dataclass(frozen=True)
 class QueryResult:
-    """Structured RAG response with grounded answer, source citations, and retrieved chunks."""
+    """Structured RAG or AI Agent response with grounded answer, source citations, and tool activity."""
 
     answer: str
     sources: list[SourceCitation]
@@ -87,6 +87,8 @@ class QueryResult:
     latency_ms: float = 0.0
     tokens_estimated: int = 0
     cache_hit: bool = False
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    reasoning_summary: str = ""
 
 
 @dataclass(frozen=True)
