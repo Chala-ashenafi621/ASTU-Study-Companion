@@ -54,7 +54,7 @@ def export_as_markdown(
     metadata_lines: list[str] | None = None,
 ) -> bytes:
     """Build a well-formatted Markdown document with headings, metadata, and citations."""
-    parts = [f"# {title.strip() or 'ASTU Study Companion Export'}", ""]
+    parts = [f"# {title.strip() or 'ASTU AI Assistant Export'}", ""]
     if metadata_lines:
         for line in metadata_lines:
             if line.strip():
@@ -76,7 +76,7 @@ def export_as_pdf(
     """Generate a valid multi-page PDF 1.4 document with headings, wrapped lines, and citations."""
     lines_spec: list[tuple[str, int, str]] = []  # (font_key F1/F2, font_size, text)
 
-    lines_spec.append(("F2", 16, _to_latin1_safe(title.strip() or "ASTU Study Companion Export")))
+    lines_spec.append(("F2", 16, _to_latin1_safe(title.strip() or "ASTU AI Assistant Export")))
     if metadata_lines:
         for m in metadata_lines:
             if m.strip():

@@ -10,11 +10,14 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from llama_index.core import Settings
 
 from auth.service import AuthService
+
+if TYPE_CHECKING:
+    from agent.study_agent import StudyAgentService
 from config.prompts import (
     AUTO_TITLE_PROMPT,
     CHAT_TOOL_INSTRUCTIONS,
@@ -54,7 +57,7 @@ from utils.logging_utils import APP_LOGGER_NAME
 
 logger = logging.getLogger(f"{APP_LOGGER_NAME}.qa")
 
-VALID_ASSISTANT_MODES = {"auto", "general", "study_materials"}
+VALID_ASSISTANT_MODES = {"auto", "agent", "general", "study_materials"}
 VALID_MESSAGE_STATUSES = {"completed", "generating", "stopped", "failed"}
 DEFAULT_AUTO_TITLES = {"New Study Session", "New Chat", ""}
 
@@ -231,9 +234,9 @@ def group_conversations_by_date(
 def _build_bounded_history(
     messages: list[MessageRecord],
     max_turns: int = 10,
-    max_chars: int = 4500,
+    max_chars: int = 6500,
 ) -> list[dict[str, str]]:
-    """Select recent completed turns within character budget so long chats stay fast."""
+    """Select recent completed turns within character budget so long chats and quizzes stay fast and accurate."""
     eligible = [
         m
         for m in messages
@@ -242,8 +245,9 @@ def _build_bounded_history(
     recent = eligible[-max_turns:]
     selected: list[dict[str, str]] = []
     used = 0
-    for m in reversed(recent):
-        snippet = m.content.strip()[:1000]
+    for idx, m in enumerate(reversed(recent)):
+        per_msg_cap = 2800 if idx == 0 else 1000
+        snippet = m.content.strip()[:per_msg_cap]
         if used > 0 and used + len(snippet) > max_chars:
             break
         selected.append({"role": m.role, "content": snippet})
@@ -253,7 +257,7 @@ def _build_bounded_history(
 
 
 class QAService:
-    """Conversational AI & RAG coordinator supporting general chat, grounded study mode, streaming, edits, attachments, and tools."""
+    """Conversational AI & RAG coordinator supporting tool-using AI Agent, general chat, grounded study mode, streaming, edits, attachments, and tools."""
 
     def __init__(
         self,
@@ -262,15 +266,46 @@ class QAService:
         materials: MaterialService,
         auth: AuthService | None = None,
         provider: AIProvider | None = None,
+        agent_service: StudyAgentService | None = None,
+        agent_llm: Any = None,
+        use_agent: bool | None = None,
     ) -> None:
         self.db = db
         self.config = config
         self.materials = materials
         self.auth = auth
+        self._has_custom_provider = provider is not None
         self.provider: AIProvider = provider or DEFAULT_PROVIDER_REGISTRY.create(config, "gemini")
+        if agent_service is not None:
+            self.agent: StudyAgentService = agent_service
+        else:
+            from agent.study_agent import StudyAgentService as _StudyAgentService
+
+            self.agent = _StudyAgentService(
+                config=config,
+                materials=materials,
+                llm=agent_llm,
+            )
+        self._use_agent = use_agent
         self._response_cache = BoundedTTLCache(max_items=256, ttl_seconds=900.0)
         self._stop_lock = threading.RLock()
         self._stop_events: dict[str, threading.Event] = {}
+
+    def _should_use_agent(self, requested_mode: str, strategy: str) -> bool:
+        """Determine whether to route this turn through the LlamaIndex tool-using AI Agent."""
+        mode = (requested_mode or "auto").strip().lower()
+        if mode == "general":
+            return False
+        if mode == "agent":
+            return True
+        if self._use_agent is not None:
+            return self._use_agent
+        if self.agent._explicit_llm is not None:
+            return True
+        if self._has_custom_provider:
+            return False
+        llm = self.agent._resolve_llm()
+        return bool(getattr(getattr(llm, "metadata", None), "is_function_calling_model", False))
 
     # --- Cooperative Stop Controls ---
 
@@ -447,6 +482,7 @@ class QAService:
 
     def delete_conversation(self, user_id: str, conversation_id: str) -> None:
         self.get_conversation(user_id, conversation_id)
+        self.agent.clear_session_memory(user_id, conversation_id)
         with self._stop_lock:
             self._stop_events.pop(conversation_id, None)
         with self.db.transaction() as conn:
@@ -848,7 +884,7 @@ class QAService:
                 )
             return "study_materials", indexed_docs
 
-        # Auto mode: use study materials whenever scoped or indexed materials exist; otherwise General AI.
+        # Auto/Agent mode: use study materials whenever scoped or indexed materials exist; otherwise General AI.
         if course_id or document_ids:
             if not indexed_docs:
                 raise StudyCompanionError(
@@ -858,6 +894,9 @@ class QAService:
 
         if indexed_docs:
             return "study_materials", indexed_docs
+
+        if mode == "agent":
+            return "agent", []
 
         return "general", []
 
@@ -999,8 +1038,9 @@ class QAService:
         mode: str = "auto",
         attachments: list[dict[str, Any]] | None = None,
         request_id: str = "",
+        on_tool_status: Callable[[str], None] | None = None,
     ) -> tuple[ConversationRecord, QueryResult, int]:
-        """Run conversational AI or document-grounded RAG, persist messages, and handle duplicate requests."""
+        """Run AI Agent, conversational AI, or document-grounded RAG, persist messages, and handle duplicate requests."""
         cleaned = (question or "").strip()
         if not cleaned:
             raise ValidationError("Please enter a non-empty question.")
@@ -1072,7 +1112,70 @@ class QAService:
             indexed_docs=indexed_docs,
             effective_opts=effective_opts,
             on_retrieved=on_retrieved,
+            requested_mode=mode,
+            on_tool_status=on_tool_status,
         )
+
+    def _run_agent_turn(
+        self,
+        user_id: str,
+        conversation: ConversationRecord,
+        question: str,
+        strategy: str,
+        indexed_docs: list[DocumentRecord],
+        effective_opts: QueryOptions,
+        on_retrieved: Callable[[list[RetrievedChunk]], None] | None = None,
+        on_tool_status: Callable[[str], None] | None = None,
+    ) -> tuple[QueryResult, dict[str, Any], int]:
+        """Execute one turn through the LlamaIndex StudyAgentService and build QueryResult + metadata."""
+        used_top_k = effective_opts.top_k or self.config.similarity_top_k
+        strict_mode = strategy == "study_materials"
+        agent_res = self.agent.run(
+            user_id=user_id,
+            message=question,
+            conversation_id=conversation.id,
+            conversation_history=effective_opts.conversation_history,
+            course_id=effective_opts.course_id,
+            document_ids=effective_opts.document_ids,
+            top_k=used_top_k,
+            answer_style=effective_opts.answer_style,
+            follow_up_action=effective_opts.follow_up_action,
+            strict_study_mode=strict_mode,
+            has_indexed_docs=bool(indexed_docs),
+            on_status=on_tool_status,
+        )
+        if on_retrieved is not None and agent_res.retrieved_chunks:
+            on_retrieved(agent_res.retrieved_chunks)
+
+        result = QueryResult(
+            answer=agent_res.answer,
+            sources=agent_res.sources,
+            retrieved_chunks=agent_res.retrieved_chunks,
+            sources_summary=agent_res.sources_summary,
+            answer_style=effective_opts.answer_style,
+            insufficient_context=agent_res.insufficient_context,
+            latency_ms=agent_res.latency_ms,
+            tokens_estimated=agent_res.tokens_estimated,
+            tool_calls=agent_res.tool_calls,
+            reasoning_summary=agent_res.reasoning_summary,
+        )
+        effective_mode = "study_materials" if (agent_res.used_documents or strict_mode) else "agent"
+        meta_dict = {
+            "model": self.config.llm_model,
+            "provider": self.provider.provider_name,
+            "agent_used": True,
+            "agent_type": agent_res.agent_type,
+            "tool_calls": agent_res.tool_calls,
+            "reasoning_summary": agent_res.reasoning_summary,
+            "used_documents": agent_res.used_documents,
+            "mode": effective_mode,
+            "top_k": used_top_k,
+            "document_count": len(indexed_docs),
+            "sources_summary": agent_res.sources_summary,
+            "answer_style": effective_opts.answer_style,
+            "insufficient_context": agent_res.insufficient_context,
+        }
+        return result, meta_dict, used_top_k
 
     def _synthesize_for_existing_turn(
         self,
@@ -1084,8 +1187,70 @@ class QAService:
         effective_opts: QueryOptions,
         on_retrieved: Callable[[list[RetrievedChunk]], None] | None = None,
         replace_assistant_msg_id: str | None = None,
+        requested_mode: str = "auto",
+        on_tool_status: Callable[[str], None] | None = None,
     ) -> tuple[ConversationRecord, QueryResult, int]:
         used_top_k = effective_opts.top_k or self.config.similarity_top_k
+
+        if self._should_use_agent(requested_mode, strategy):
+            try:
+                if self.auth is not None:
+                    self.auth.consume_ai_quota(user_id)
+                result, meta_dict, used_top_k = self._run_agent_turn(
+                    user_id=user_id,
+                    conversation=conversation,
+                    question=question,
+                    strategy=strategy,
+                    indexed_docs=indexed_docs,
+                    effective_opts=effective_opts,
+                    on_retrieved=on_retrieved,
+                    on_tool_status=on_tool_status,
+                )
+                if self.auth is not None:
+                    self.auth.record_system_event(
+                        user_id,
+                        "agent_query",
+                        "ok",
+                        f"AI Agent completed ({len(result.tool_calls)} tool call(s))",
+                    )
+            except StudyCompanionError as exc:
+                if self.auth is not None:
+                    self.auth.record_system_event(user_id, "agent_query", "error", str(exc))
+                self._record_failed_assistant_turn(user_id, conversation.id, str(exc), strategy, replace_assistant_msg_id)
+                raise
+            except Exception as exc:
+                friendly = format_friendly_api_error(exc, self.config.api_key)
+                if self.auth is not None:
+                    self.auth.record_system_event(user_id, "agent_query", "error", friendly)
+                self._record_failed_assistant_turn(user_id, conversation.id, friendly, strategy, replace_assistant_msg_id)
+                raise StudyCompanionError(friendly) from exc
+
+            eff_mode = meta_dict["mode"]
+            if replace_assistant_msg_id:
+                self._update_message_record(
+                    user_id=user_id,
+                    message_id=replace_assistant_msg_id,
+                    content=result.answer,
+                    status="completed",
+                    answer_style=result.answer_style,
+                    mode=eff_mode,
+                    sources=self._sources_to_dicts(result.sources),
+                    retrieved_chunks=self._chunks_to_dicts(result.retrieved_chunks),
+                    metadata=meta_dict,
+                )
+            else:
+                self.append_message(
+                    user_id=user_id,
+                    conversation_id=conversation.id,
+                    role="assistant",
+                    content=result.answer,
+                    answer_style=result.answer_style,
+                    mode=eff_mode,
+                    sources=self._sources_to_dicts(result.sources),
+                    retrieved_chunks=self._chunks_to_dicts(result.retrieved_chunks),
+                    metadata=meta_dict,
+                )
+            return self.get_conversation(user_id, conversation.id), result, used_top_k
 
         if strategy == "general":
             try:
@@ -1312,8 +1477,9 @@ class QAService:
         attachments: list[dict[str, Any]] | None = None,
         request_id: str = "",
         stop_event: threading.Event | None = None,
+        on_tool_status: Callable[[str], None] | None = None,
     ):
-        """Stream real provider tokens with cooperative stop-generation and status persistence."""
+        """Stream real provider tokens or AI Agent results with cooperative stop-generation and status persistence."""
         cleaned = (question or "").strip()
         if not cleaned:
             raise ValidationError("Please enter a non-empty question.")
@@ -1385,8 +1551,66 @@ class QAService:
 
         cancel_ev = stop_event or self._register_stop_event(conversation.id)
         used_k = effective_opts.top_k or self.config.similarity_top_k
+        agent_meta_extra: dict[str, Any] = {}
+        eff_mode = strategy
 
-        if strategy == "general":
+        if self._should_use_agent(mode, strategy):
+            try:
+                agent_result, agent_meta, used_k = self._run_agent_turn(
+                    user_id=user_id,
+                    conversation=conversation,
+                    question=cleaned,
+                    strategy=strategy,
+                    indexed_docs=indexed_docs,
+                    effective_opts=effective_opts,
+                    on_tool_status=on_tool_status,
+                )
+                if self.auth is not None:
+                    self.auth.record_system_event(
+                        user_id,
+                        "agent_query",
+                        "ok",
+                        f"AI Agent completed ({len(agent_result.tool_calls)} tool call(s))",
+                    )
+            except Exception as exc:
+                friendly = (
+                    str(exc)
+                    if isinstance(exc, StudyCompanionError)
+                    else format_friendly_api_error(exc, self.config.api_key)
+                )
+                if self.auth is not None:
+                    self.auth.record_system_event(user_id, "agent_query", "error", friendly)
+                self._clear_stop_event(conversation.id, cancel_ev)
+                self._update_message_record(
+                    user_id,
+                    placeholder.id,
+                    f"⚠️ Unable to answer right now: {friendly}",
+                    status="failed",
+                    mode=strategy,
+                    error_message=friendly,
+                )
+                raise StudyCompanionError(friendly) from exc
+
+            sources = agent_result.sources
+            chunks = agent_result.retrieved_chunks
+            summary = agent_result.sources_summary
+            condensed = None
+            eff_mode = agent_meta["mode"]
+            agent_meta_extra = {
+                "agent_used": True,
+                "agent_type": agent_meta.get("agent_type", "FunctionAgent"),
+                "tool_calls": agent_result.tool_calls,
+                "reasoning_summary": agent_result.reasoning_summary,
+            }
+
+            def _agent_stream_iter() -> Iterator[str]:
+                for chunk in agent_result.answer.splitlines(keepends=True) or [agent_result.answer]:
+                    if cancel_ev.is_set():
+                        break
+                    yield chunk
+
+            token_iter = _agent_stream_iter()
+        elif strategy == "general":
             history_text = format_history_text(effective_opts.conversation_history, max_turns=8)
             prompt = build_general_chat_prompt(
                 question=cleaned,
@@ -1471,13 +1695,14 @@ class QAService:
                     "model": self.config.llm_model,
                     "provider": self.provider.provider_name,
                     "used_documents": bool(sources),
-                    "mode": strategy,
+                    "mode": eff_mode,
                     "top_k": used_k,
                     "document_count": len(indexed_docs),
                     "sources_summary": summary,
                     "answer_style": effective_opts.answer_style,
                     "condensed_query": condensed,
-                    "insufficient_context": (strategy == "study_materials" and is_insufficient_answer(final_text)),
+                    "insufficient_context": (eff_mode == "study_materials" and is_insufficient_answer(final_text)),
+                    **agent_meta_extra,
                 }
                 self._update_message_record(
                     user_id=user_id,
@@ -1485,7 +1710,7 @@ class QAService:
                     content=final_text,
                     status=status,
                     answer_style=effective_opts.answer_style,
-                    mode=strategy,
+                    mode=eff_mode,
                     sources=self._sources_to_dicts(sources),
                     retrieved_chunks=self._chunks_to_dicts(chunks),
                     metadata=meta_dict,
@@ -1554,6 +1779,7 @@ class QAService:
             indexed_docs=indexed_docs,
             effective_opts=effective_opts,
             replace_assistant_msg_id=assistant_message_id,
+            requested_mode=eff_mode,
         )
 
     def retry_failed_message(
@@ -1610,6 +1836,7 @@ class QAService:
                 (now, conv.id, user_id),
             )
 
+        self.agent.clear_session_memory(user_id, conv.id)
         prior_history = _build_bounded_history(msgs[:target_idx])
         opts = options or QueryOptions()
         eff_mode = mode or target_msg.mode or conv.default_mode or "auto"
@@ -1645,6 +1872,7 @@ class QAService:
             strategy=strategy,
             indexed_docs=indexed_docs,
             effective_opts=effective_opts,
+            requested_mode=eff_mode,
         )
 
     # --- Chat-Integrated Assistant Tools (Section 7) ---

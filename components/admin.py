@@ -15,7 +15,11 @@ def render_admin_page(user: User, auth_service: AuthService) -> None:
         st.error("Administrator privileges are required.")
         return
 
-    st.subheader("Administration & System Monitoring")
+    h_l, h_r = st.columns([4, 1.2])
+    h_l.subheader("Administration & System Monitoring")
+    if h_r.button("← Back to Chat", key="admin_back_to_chat", use_container_width=True):
+        st.session_state["nav_page"] = "Chat"
+        st.rerun()
     t_users, t_health, t_audit = st.tabs(["User Administration", "System Health & Errors", "Audit Logs"])
 
     with t_users:
