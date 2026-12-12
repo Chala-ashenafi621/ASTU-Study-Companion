@@ -478,3 +478,118 @@ def test_app_renders_sidebar_with_uploaded_materials_and_courses(monkeypatch, tm
     assert not at.exception
     assert len(at.code) >= 1
     db.close()
+
+
+def test_app_auth_ui_storm_branding_errors_registration_and_password_reset_flows(monkeypatch, tmp_path: Path):
+    st.cache_resource.clear()
+
+    fake_cfg = AppConfig(
+        api_key="test-key",
+        data_dir=tmp_path / "data",
+        chroma_dir=tmp_path / "chroma_db",
+        collection_name="astu_auth_ui_flows",
+        llm_model="gemini-3.5-flash-lite",
+        embed_model="gemini-embedding-001",
+        chunk_size=128,
+        chunk_overlap=16,
+        similarity_top_k=3,
+        max_upload_size_bytes=1024 * 1024,
+        allowed_extensions=(".pdf", ".txt", ".md", ".docx", ".pptx", ".csv", ".xlsx"),
+        log_level="INFO",
+        db_path=tmp_path / "data" / "test.db",
+        reset_outbox_dir=tmp_path / "outbox",
+    )
+
+    def fake_configure_models(_cfg):
+        Settings.llm = MockLLM()
+        Settings.embed_model = LocalHashingEmbedding()
+
+    monkeypatch.setattr(config, "load_settings", lambda: fake_cfg)
+    monkeypatch.setattr(rag_models, "configure_models", fake_configure_models)
+
+    at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not at.exception
+
+    # Verify storm-inspired ASTU AI Assistant branding & copy
+    rendered_html = "\n".join(m.value for m in at.markdown)
+    assert "ASTU AI Assistant" in rendered_html
+    assert "Your Intelligence." in rendered_html
+    assert "Your Knowledge." in rendered_html
+    assert "Your AI." in rendered_html
+    assert "A smarter way to explore, understand, and learn." in rendered_html
+    assert "Welcome Back" in rendered_html
+    assert "Continue your conversation with ASTU AI Assistant." in rendered_html
+    assert "ChatGPT" not in rendered_html
+    assert "Gemini" not in rendered_html
+    assert any(cb.label == "Remember me" for cb in at.checkbox)
+
+    # Invalid login displays error alert and blocks access
+    [ti for ti in at.text_input if ti.label == "Email address"][0].set_value("missing@astu.edu.et")
+    [ti for ti in at.text_input if ti.label == "Password"][0].set_value("WrongPass123")
+    at = [b for b in at.button if b.label == "Sign In"][0].click().run()
+    assert not at.exception
+    assert any("Invalid email or password" in e.value for e in at.error)
+    assert len(at.chat_input) == 0
+
+    # Switch to Registration view
+    at = [b for b in at.button if b.key == "goto_register_btn"][0].click().run()
+    assert not at.exception
+    assert any("Create Account" in m.value for m in at.markdown)
+
+    # Password mismatch shows validation error
+    [ti for ti in at.text_input if ti.key == "reg_name"][0].set_value("Selamawit Kebede")
+    [ti for ti in at.text_input if ti.key == "reg_email"][0].set_value("selam@astu.edu.et")
+    [ti for ti in at.text_input if ti.key == "reg_dept"][0].set_value("Software Engineering")
+    [ti for ti in at.text_input if ti.key == "reg_password"][0].set_value("StormPass123")
+    [ti for ti in at.text_input if ti.key == "reg_confirm"][0].set_value("Mismatch123")
+    at = [b for b in at.button if b.label == "Create Account"][0].click().run()
+    assert any("Passwords do not match" in e.value for e in at.error)
+
+    # Valid registration creates account, auto-signs in, and shows welcome toast
+    [ti for ti in at.text_input if ti.key == "reg_password"][0].set_value("StormPass123")
+    [ti for ti in at.text_input if ti.key == "reg_confirm"][0].set_value("StormPass123")
+    at = [b for b in at.button if b.label == "Create Account"][0].click().run()
+    assert not at.exception
+    assert at.session_state["auth_session_token"]
+    assert len(at.chat_input) == 1
+    assert any("Selamawit Kebede" in t.value for t in at.toast)
+
+    # Sign out back to login view
+    at = [b for b in at.sidebar.button if b.label == "Sign Out"][0].click().run()
+    assert not at.exception
+    assert len(at.chat_input) == 0
+
+    # Navigate to Forgot Password and request a reset token
+    at = [b for b in at.button if b.key == "goto_forgot_btn"][0].click().run()
+    assert not at.exception
+    [ti for ti in at.text_input if ti.key == "reset_req_email"][0].set_value("selam@astu.edu.et")
+    at = [b for b in at.button if b.label == "Request Reset Code"][0].click().run()
+    assert not at.exception
+    assert any("If an account with that email exists" in info.value for info in at.info)
+
+    outbox_files = list((tmp_path / "outbox").glob("reset_*.json"))
+    assert len(outbox_files) == 1
+    import json
+
+    reset_token = json.loads(outbox_files[0].read_text(encoding="utf-8"))["reset_token"]
+
+    # Proceed to Reset Password view and confirm new password
+    at = [b for b in at.button if b.key == "goto_reset_after_req_btn"][0].click().run()
+    assert not at.exception
+    [ti for ti in at.text_input if ti.key == "reset_token_input"][0].set_value(reset_token)
+    [ti for ti in at.text_input if ti.key == "reset_new_pw"][0].set_value("StormNewPass456")
+    [ti for ti in at.text_input if ti.key == "reset_confirm_pw"][0].set_value("StormNewPass456")
+    at = [b for b in at.button if b.label == "Set New Password"][0].click().run()
+    assert not at.exception
+    assert any("Password updated!" in s.value for s in at.success)
+
+    # Return to Sign In and authenticate with new password + Remember me
+    at = [b for b in at.button if b.key == "goto_login_after_reset_btn"][0].click().run()
+    assert not at.exception
+    [ti for ti in at.text_input if ti.key == "login_email"][0].set_value("selam@astu.edu.et")
+    [ti for ti in at.text_input if ti.key == "login_password"][0].set_value("StormNewPass456")
+    [cb for cb in at.checkbox if cb.key == "login_remember_me"][0].set_value(True)
+    at = [b for b in at.button if b.label == "Sign In"][0].click().run()
+    assert not at.exception
+    assert at.session_state["auth_session_token"]
+    assert len(at.chat_input) == 1

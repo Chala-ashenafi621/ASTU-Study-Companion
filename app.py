@@ -87,6 +87,10 @@ def main() -> None:
     if user is None:
         return
 
+    welcome_name = st.session_state.pop("auth_login_welcome", None)
+    if welcome_name:
+        st.toast(f"Welcome back, {welcome_name}!", icon="⚡")
+
     sidebar_state = render_sidebar(
         user=user,
         auth_service=auth_service,

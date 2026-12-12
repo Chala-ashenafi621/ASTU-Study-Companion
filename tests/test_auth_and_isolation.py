@@ -215,3 +215,34 @@ def test_strict_cross_user_isolation_across_docs_courses_conversations_and_notes
     )
     _, bob_res, _ = qa.ask_question(bob.id, "What is ALPHA-9981?")
     assert all(s.filename != "alice_secret.txt" for s in bob_res.sources)
+
+
+def test_login_remember_me_extends_session_ttl(env_services):
+    _, db, auth, _, _ = env_services
+    user = auth.register_user("Dawit Mekonnen", "dawit@astu.edu.et", "DawitPass123")
+
+    _, short_tok = auth.login_user("dawit@astu.edu.et", "DawitPass123", remember_me=False)
+    _, long_tok = auth.login_user("dawit@astu.edu.et", "DawitPass123", remember_me=True)
+
+    from auth.service import _hash_token
+
+    with db.transaction() as conn:
+        short_row = conn.execute(
+            "SELECT created_at, expires_at FROM sessions WHERE token_hash = ?",
+            (_hash_token(short_tok),),
+        ).fetchone()
+        long_row = conn.execute(
+            "SELECT created_at, expires_at FROM sessions WHERE token_hash = ?",
+            (_hash_token(long_tok),),
+        ).fetchone()
+
+    short_hours = (
+        datetime.fromisoformat(short_row["expires_at"]) - datetime.fromisoformat(short_row["created_at"])
+    ).total_seconds() / 3600.0
+    long_hours = (
+        datetime.fromisoformat(long_row["expires_at"]) - datetime.fromisoformat(long_row["created_at"])
+    ).total_seconds() / 3600.0
+
+    assert 23.9 <= short_hours <= 24.1
+    assert long_hours >= 167.9
+    assert auth.authenticate_session(long_tok).id == user.id

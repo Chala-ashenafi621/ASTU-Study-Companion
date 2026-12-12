@@ -213,11 +213,12 @@ class AuthService:
         logger.info("Registered new user id=%s", user_id)
         return _row_to_user(row)
 
-    def _create_session(self, conn, user_id: str) -> str:
+    def _create_session(self, conn, user_id: str, ttl_hours: int | None = None) -> str:
         raw_token = secrets.token_urlsafe(32)
         token_hash = _hash_token(raw_token)
         now_dt = datetime.now(timezone.utc)
-        expires_dt = now_dt + timedelta(hours=self.config.session_ttl_hours)
+        effective_ttl = ttl_hours if ttl_hours is not None else self.config.session_ttl_hours
+        expires_dt = now_dt + timedelta(hours=effective_ttl)
         conn.execute(
             """
             INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, revoked_at)
@@ -233,7 +234,7 @@ class AuthService:
         )
         return raw_token
 
-    def login_user(self, email: str, password: str) -> tuple[User, str]:
+    def login_user(self, email: str, password: str, remember_me: bool = False) -> tuple[User, str]:
         """Authenticate email and password, returning (User, raw_session_token)."""
         clean_email = validate_email(email)
         if not password:
@@ -249,14 +250,15 @@ class AuthService:
             if (row["status"] or "active") != "active":
                 raise AuthenticationError("Your account is currently suspended. Please contact an administrator.")
 
-            token = self._create_session(conn, row["id"])
+            session_ttl = max(self.config.session_ttl_hours, 24 * 7) if remember_me else self.config.session_ttl_hours
+            token = self._create_session(conn, row["id"], ttl_hours=session_ttl)
             self._insert_audit_log(
                 conn,
                 actor_user_id=row["id"],
                 target_user_id=row["id"],
                 event_type="user_login",
                 severity="info",
-                details={},
+                details={"remember_me": bool(remember_me)},
             )
             user = _row_to_user(row)
 

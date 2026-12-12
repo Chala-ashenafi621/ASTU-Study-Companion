@@ -373,6 +373,10 @@ def render_sidebar(
             st.query_params.pop("chat", None)
             for key in (
                 "auth_session_token",
+                "auth_login_welcome",
+                "auth_view",
+                "auth_reset_notice",
+                "auth_reset_success",
                 "active_conversation_id",
                 "new_chat_mode",
                 "nav_page",
