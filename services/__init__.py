@@ -19,6 +19,7 @@ from services.materials import (
     MaterialService,
 )
 from services.qa import (
+    AgentExecutionRecord,
     ConversationRecord,
     ConversationSearchHit,
     MessageFeedbackRecord,
@@ -39,6 +40,7 @@ from services.study_tools import (
 )
 
 __all__ = [
+    "AgentExecutionRecord",
     "AttemptResult",
     "BookmarkRecord",
     "ConversationRecord",

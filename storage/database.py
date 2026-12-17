@@ -334,12 +334,32 @@ CREATE TABLE IF NOT EXISTS system_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_system_events_created_at ON system_events(created_at);
+
+CREATE TABLE IF NOT EXISTS agent_executions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_message_id TEXT NOT NULL DEFAULT '',
+    assistant_message_id TEXT NOT NULL DEFAULT '',
+    user_message TEXT NOT NULL,
+    agent_response TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    tool_arguments_json TEXT NOT NULL DEFAULT '{}',
+    tool_status TEXT NOT NULL,
+    output_preview TEXT NOT NULL DEFAULT '',
+    duration_ms REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_exec_user_created ON agent_executions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exec_conv ON agent_executions(conversation_id, created_at ASC);
 """
 
 POST_MIGRATION_INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS idx_conversations_user_updated ON conversations(user_id, is_archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_user_req ON messages(user_id, request_id);
+CREATE INDEX IF NOT EXISTS idx_agent_exec_user_conv ON agent_executions(user_id, conversation_id, created_at ASC);
 """
 
 MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {

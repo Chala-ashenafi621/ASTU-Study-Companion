@@ -28,6 +28,10 @@ class UsageLimitError(StudyCompanionError):
     """Raised when a user exceeds configured storage, document count, or AI usage quotas."""
 
 
+class AgentCancelledError(StudyCompanionError):
+    """Raised when an ongoing AI Agent execution is cancelled by user request or timeout."""
+
+
 def redact_api_key(message: str, api_key: str | None = None) -> str:
     """Replace an API key if it accidentally appears inside an exception message."""
     if api_key and api_key in message:
