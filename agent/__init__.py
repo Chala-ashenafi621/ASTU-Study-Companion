@@ -2,9 +2,14 @@
 
 from agent.study_agent import AgentExecutionResult, StudyAgentService
 from agent.tools import (
+    TOOL_ACTION_LABELS,
     AgentToolContext,
     StudyToolkit,
+    ToolRegistry,
+    ToolSpec,
+    build_tool_registry,
     create_study_tools,
+    get_tool_action_label,
 )
 
 __all__ = [
@@ -12,5 +17,10 @@ __all__ = [
     "AgentToolContext",
     "StudyAgentService",
     "StudyToolkit",
+    "TOOL_ACTION_LABELS",
+    "ToolRegistry",
+    "ToolSpec",
+    "build_tool_registry",
     "create_study_tools",
+    "get_tool_action_label",
 ]

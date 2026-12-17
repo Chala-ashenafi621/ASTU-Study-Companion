@@ -52,6 +52,8 @@ def get_services() -> tuple[AuthService, MaterialService, QAService, StudyToolsS
     qa_service = QAService(db=db, config=settings, materials=materials, auth=auth_service)
     study_tools = StudyToolsService(db=db, config=settings, auth=auth_service, materials=materials)
     learning = LearningService(db=db, materials=materials, qa=qa_service)
+    qa_service.agent.study_tools_service = study_tools
+    qa_service.agent.learning_service = learning
     return auth_service, materials, qa_service, study_tools, learning
 
 

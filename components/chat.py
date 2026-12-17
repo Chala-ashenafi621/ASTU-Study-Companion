@@ -118,12 +118,13 @@ def _render_agent_activity_expander(meta: dict[str, Any]) -> None:
         if tool_calls:
             for idx, tc in enumerate(tool_calls, start=1):
                 tname = tc.get("tool_name", "unknown")
+                action_lbl = tc.get("action_label") or tname.replace("_", " ").title()
                 status = tc.get("status", "ok")
                 dur = tc.get("duration_ms")
                 args = tc.get("arguments") or {}
                 arg_str = ", ".join(f"{k}={repr(v)}" for k, v in args.items() if v not in (None, ""))
                 dur_str = f" · {dur:.0f} ms" if isinstance(dur, (int, float)) else ""
-                st.markdown(f"**{idx}. `{tname}({arg_str})`** — `{status}`{dur_str}")
+                st.markdown(f"**{idx}. {action_lbl}** (`{tname}({arg_str})`) — `{status}`{dur_str}")
                 preview = tc.get("output_preview")
                 if preview:
                     st.caption(preview)
@@ -209,17 +210,18 @@ def _render_top_bar(
     qa_service: QAService,
     conversation_id: str | None,
 ) -> None:
-    """Render a minimal ChatGPT/Gemini-style top context bar with quick Knowledge Base popover."""
+    """Render a minimal ChatGPT/Gemini-style top context bar with quick Agent Mode toggle and Knowledge Base popover."""
     indexed_docs = materials.list_documents(user.id, status=STATUS_INDEXED)
     mode_labels = {
         "auto": "✦ AI Agent · Auto",
+        "agent": "✦ AI Agent Mode",
         "general": "💡 General AI",
         "study_materials": "📚 Knowledge Base Only",
     }
     mode_badge = mode_labels.get(assistant_mode, "✦ AI Agent")
     chat_title = conv.title if conv is not None else "New Chat"
 
-    bar_l, bar_r = st.columns([4, 1.3])
+    bar_l, bar_toggle, bar_r = st.columns([3.2, 1.25, 1.35])
     with bar_l:
         st.markdown(
             f'<div class="chat-context-bar">'
@@ -228,6 +230,17 @@ def _render_top_bar(
             f"</div>",
             unsafe_allow_html=True,
         )
+    with bar_toggle:
+        is_agent_on = assistant_mode in {"auto", "agent"}
+        toggled = st.toggle(
+            "✦ Agent Mode",
+            value=is_agent_on,
+            key="chat_agent_mode_toggle",
+            help="Toggle autonomous AI Agent tools (study tools, math, code inspection, study plans, and history search).",
+        )
+        if toggled != is_agent_on:
+            st.session_state["pending_assistant_mode"] = "agent" if toggled else "general"
+            st.rerun()
     with bar_r:
         with st.popover(f"📚 Knowledge ({len(indexed_docs)})", use_container_width=True):
             if indexed_docs:
@@ -415,6 +428,48 @@ def render_chat_interface(
             st.markdown(pills_html, unsafe_allow_html=True)
 
             st.markdown(msg.content)
+
+            pending_confirmations = [
+                p for p in (meta.get("pending_confirmations") or []) if p.get("status") == "pending"
+            ]
+            for pending in pending_confirmations:
+                act_id = str(pending.get("action_id") or "")
+                with st.container(border=True):
+                    st.warning(f"**Confirmation Required:** {pending.get('summary', 'Sensitive action')}")
+                    c_ok, c_cancel = st.columns(2)
+                    if c_ok.button(
+                        "Confirm Action",
+                        key=f"confirm_act_{msg.id}_{act_id}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        try:
+                            qa_service.execute_pending_agent_action(
+                                user_id=user.id,
+                                conversation_id=msg.conversation_id,
+                                message_id=msg.id,
+                                action_id=act_id,
+                                confirm=True,
+                            )
+                            st.rerun()
+                        except StudyCompanionError as exc:
+                            st.error(str(exc))
+                    if c_cancel.button(
+                        "Cancel",
+                        key=f"cancel_act_{msg.id}_{act_id}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            qa_service.execute_pending_agent_action(
+                                user_id=user.id,
+                                conversation_id=msg.conversation_id,
+                                message_id=msg.id,
+                                action_id=act_id,
+                                confirm=False,
+                            )
+                            st.rerun()
+                        except StudyCompanionError as exc:
+                            st.error(str(exc))
 
             summary = meta.get("sources_summary", "")
             if summary:
@@ -671,7 +726,7 @@ def render_chat_interface(
         with st.chat_message("assistant"):
             try:
                 status_box = (
-                    st.status("✦ ASTU AI Assistant is analyzing your request...", expanded=False)
+                    st.status("✦ ASTU AI Agent is analyzing your request...", expanded=True)
                     if assistant_mode != "general"
                     else None
                 )
@@ -681,6 +736,7 @@ def render_chat_interface(
                     tool_logs.append(msg_txt)
                     if status_box is not None:
                         status_box.write(msg_txt)
+                        status_box.update(label=f"✦ {msg_txt}", state="running")
 
                 conv, token_stream, _, _, summary, _ = qa_service.ask_question_stream(
                     user_id=user.id,
@@ -693,13 +749,17 @@ def render_chat_interface(
                     on_tool_status=_on_tool_status,
                 )
                 if status_box is not None:
+                    completed_steps = [
+                        l for l in tool_logs if l.startswith("Completed:") or "reported an error" in l
+                    ]
                     label = (
-                        f"✦ Completed ({len([l for l in tool_logs if 'Running' in l])} tool call(s))"
-                        if tool_logs
+                        f"✦ Agent finished ({len(completed_steps)} step(s))"
+                        if completed_steps
                         else "✦ Ready"
                     )
                     status_box.update(label=label, state="complete", expanded=False)
-                if st.button("⏹ Stop Generating", key=f"stop_gen_{conv.id}"):
+                stop_label = "⏹ Stop Agent" if assistant_mode != "general" else "⏹ Stop Generating"
+                if st.button(stop_label, key=f"stop_gen_{conv.id}"):
                     qa_service.request_stop(user.id, conv.id)
                 st.write_stream(token_stream)
                 st.caption(summary)

@@ -241,12 +241,16 @@ def render_sidebar(
             st.caption("Knowledge Base: no documents uploaded yet.")
 
         # Assistant behavior & retrieval scope (collapsed by default for clean ChatGPT/Gemini look)
+        if "pending_assistant_mode" in st.session_state:
+            st.session_state["qa_assistant_mode"] = st.session_state.pop("pending_assistant_mode")
+
         with st.expander("Assistant & Knowledge Scope", expanded=False):
             assistant_mode = st.radio(
                 "Assistant mode",
-                options=["auto", "general", "study_materials"],
+                options=["auto", "agent", "general", "study_materials"],
                 format_func=lambda m: {
                     "auto": "AI Agent (Auto + Tools)",
+                    "agent": "AI Agent Mode (Full Tools)",
                     "general": "General AI Chat",
                     "study_materials": "Knowledge Base Only",
                 }[m],

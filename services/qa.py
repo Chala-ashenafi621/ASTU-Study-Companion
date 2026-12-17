@@ -51,6 +51,7 @@ from utils.error_utils import (
     StudyCompanionError,
     ValidationError,
     format_friendly_api_error,
+    redact_api_key,
 )
 from utils.file_utils import sha256_bytes
 from utils.logging_utils import APP_LOGGER_NAME
@@ -131,6 +132,25 @@ class SavedNoteRecord:
     conversation_id: str | None
     title: str
     content: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class AgentExecutionRecord:
+    """Persisted per-tool execution log entry for an AI Agent turn."""
+
+    id: str
+    conversation_id: str
+    user_id: str
+    user_message_id: str
+    assistant_message_id: str
+    user_message: str
+    agent_response: str
+    tool_name: str
+    tool_arguments: dict[str, Any]
+    tool_status: str
+    output_preview: str
+    duration_ms: float
     created_at: str
 
 
@@ -285,7 +305,10 @@ class QAService:
                 config=config,
                 materials=materials,
                 llm=agent_llm,
+                qa_service=self,
             )
+        if getattr(self.agent, "qa_service", None) is None:
+            self.agent.qa_service = self
         self._use_agent = use_agent
         self._response_cache = BoundedTTLCache(max_items=256, ttl_seconds=900.0)
         self._stop_lock = threading.RLock()
@@ -1028,6 +1051,200 @@ class QAService:
         )
         return conv, res, int(amsg.metadata.get("top_k") or self.config.similarity_top_k)
 
+    def _record_agent_executions(
+        self,
+        user_id: str,
+        conversation_id: str,
+        user_message_id: str,
+        assistant_message_id: str,
+        user_message: str,
+        agent_response: str,
+        tool_calls: list[dict[str, Any]],
+        cancelled: bool = False,
+    ) -> None:
+        """Persist sanitized per-tool agent execution records scoped to user_id and conversation_id."""
+        safe_user_msg = redact_api_key(user_message or "", self.config.api_key)[:1000]
+        safe_agent_resp = redact_api_key(agent_response or "", self.config.api_key)[:2000]
+        now = utc_now_iso()
+
+        entries = list(tool_calls or [])
+        if not entries:
+            entries = [
+                {
+                    "tool_name": "direct_response",
+                    "arguments": {},
+                    "status": "cancelled" if cancelled else "ok",
+                    "output_preview": safe_agent_resp[:260],
+                    "duration_ms": 0.0,
+                }
+            ]
+
+        with self.db.transaction() as conn:
+            for tc in entries:
+                safe_args = redact_api_key(json.dumps(tc.get("arguments") or {}), self.config.api_key)[:1000]
+                safe_prev = redact_api_key(str(tc.get("output_preview") or ""), self.config.api_key)[:400]
+                conn.execute(
+                    """
+                    INSERT INTO agent_executions (
+                        id, conversation_id, user_id, user_message_id, assistant_message_id,
+                        user_message, agent_response, tool_name, tool_arguments_json,
+                        tool_status, output_preview, duration_ms, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        conversation_id,
+                        user_id,
+                        user_message_id,
+                        assistant_message_id,
+                        safe_user_msg,
+                        safe_agent_resp,
+                        str(tc.get("tool_name") or "unknown")[:80],
+                        safe_args,
+                        str(tc.get("status") or ("cancelled" if cancelled else "ok"))[:40],
+                        safe_prev,
+                        float(tc.get("duration_ms") or 0.0),
+                        now,
+                    ),
+                )
+
+    def list_agent_executions(
+        self,
+        user_id: str,
+        conversation_id: str | None = None,
+        limit: int = 100,
+    ) -> list[AgentExecutionRecord]:
+        """Return persisted agent execution records strictly scoped to the authenticated user."""
+        if conversation_id is not None:
+            self.get_conversation(user_id, conversation_id)
+        safe_limit = max(1, min(int(limit), 500))
+        with self.db.transaction() as conn:
+            if conversation_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM agent_executions
+                    WHERE user_id = ? AND conversation_id = ?
+                    ORDER BY created_at ASC, rowid ASC
+                    LIMIT ?
+                    """,
+                    (user_id, conversation_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM agent_executions
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (user_id, safe_limit),
+                ).fetchall()
+        return [
+            AgentExecutionRecord(
+                id=r["id"],
+                conversation_id=r["conversation_id"],
+                user_id=r["user_id"],
+                user_message_id=r["user_message_id"] or "",
+                assistant_message_id=r["assistant_message_id"] or "",
+                user_message=r["user_message"],
+                agent_response=r["agent_response"] or "",
+                tool_name=r["tool_name"],
+                tool_arguments=json.loads(r["tool_arguments_json"] or "{}"),
+                tool_status=r["tool_status"],
+                output_preview=r["output_preview"] or "",
+                duration_ms=float(r["duration_ms"] or 0.0),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def execute_pending_agent_action(
+        self,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+        action_id: str,
+        confirm: bool,
+    ) -> MessageRecord:
+        """Confirm or cancel a sensitive agent action (e.g. study plan deletion) with user ownership enforcement."""
+        self.get_conversation(user_id, conversation_id)
+        msg = self.get_message(user_id, message_id)
+        if msg.conversation_id != conversation_id or msg.role != "assistant":
+            raise AuthorizationError("Message not found in this conversation.")
+
+        meta = dict(msg.metadata or {})
+        pending_list = [dict(p) for p in (meta.get("pending_confirmations") or [])]
+        target = next((p for p in pending_list if p.get("action_id") == action_id), None)
+        if target is None:
+            raise ValidationError("Confirmation request not found.")
+        if target.get("status") != "pending":
+            raise ValidationError("This action has already been resolved.")
+
+        tool_name = str(target.get("tool_name") or "")
+        args = dict(target.get("arguments") or {})
+        t0 = time.perf_counter()
+
+        if not confirm:
+            target["status"] = "cancelled"
+            outcome_text = f"Action cancelled by user: {target.get('summary', tool_name)}."
+            exec_status = "cancelled"
+        else:
+            from agent.tools import AgentToolContext, StudyToolkit
+
+            ctx = AgentToolContext(
+                user_id=user_id,
+                materials=self.materials,
+                config=self.config,
+                qa_service=self,
+                allow_sensitive_execution=True,
+            )
+            toolkit = StudyToolkit(ctx)
+            if tool_name == "delete_study_plan":
+                outcome_text = toolkit.delete_study_plan(plan_id=str(args.get("plan_id") or ""), confirmed=True)
+            else:
+                raise ValidationError(f"Unsupported sensitive action '{tool_name}'.")
+            target["status"] = "confirmed"
+            exec_status = "ok"
+
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        for idx, item in enumerate(pending_list):
+            if item.get("action_id") == action_id:
+                pending_list[idx] = target
+        meta["pending_confirmations"] = pending_list
+
+        updated_content = f"{msg.content}\n\n---\n{outcome_text}"
+        updated_msg = self._update_message_record(
+            user_id=user_id,
+            message_id=msg.id,
+            content=updated_content,
+            status=msg.status,
+            answer_style=msg.answer_style,
+            mode=msg.mode,
+            sources=msg.sources,
+            retrieved_chunks=msg.retrieved_chunks,
+            metadata=meta,
+        )
+        self._record_agent_executions(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_message_id="",
+            assistant_message_id=msg.id,
+            user_message=f"[Confirmation: {tool_name}]",
+            agent_response=outcome_text,
+            tool_calls=[
+                {
+                    "tool_name": tool_name,
+                    "arguments": args,
+                    "status": exec_status,
+                    "output_preview": outcome_text[:260],
+                    "duration_ms": duration_ms,
+                }
+            ],
+            cancelled=(not confirm),
+        )
+        return updated_msg
+
     def ask_question(
         self,
         user_id: str,
@@ -1039,6 +1256,7 @@ class QAService:
         attachments: list[dict[str, Any]] | None = None,
         request_id: str = "",
         on_tool_status: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[ConversationRecord, QueryResult, int]:
         """Run AI Agent, conversational AI, or document-grounded RAG, persist messages, and handle duplicate requests."""
         cleaned = (question or "").strip()
@@ -1093,7 +1311,7 @@ class QAService:
             max_context_chars=self.config.max_context_chars,
         )
 
-        self.append_message(
+        user_msg = self.append_message(
             user_id=user_id,
             conversation_id=conversation.id,
             role="user",
@@ -1114,6 +1332,8 @@ class QAService:
             on_retrieved=on_retrieved,
             requested_mode=mode,
             on_tool_status=on_tool_status,
+            stop_event=stop_event,
+            user_message_id=user_msg.id,
         )
 
     def _run_agent_turn(
@@ -1126,6 +1346,7 @@ class QAService:
         effective_opts: QueryOptions,
         on_retrieved: Callable[[list[RetrievedChunk]], None] | None = None,
         on_tool_status: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[QueryResult, dict[str, Any], int]:
         """Execute one turn through the LlamaIndex StudyAgentService and build QueryResult + metadata."""
         used_top_k = effective_opts.top_k or self.config.similarity_top_k
@@ -1143,6 +1364,7 @@ class QAService:
             strict_study_mode=strict_mode,
             has_indexed_docs=bool(indexed_docs),
             on_status=on_tool_status,
+            stop_event=stop_event,
         )
         if on_retrieved is not None and agent_res.retrieved_chunks:
             on_retrieved(agent_res.retrieved_chunks)
@@ -1174,6 +1396,8 @@ class QAService:
             "sources_summary": agent_res.sources_summary,
             "answer_style": effective_opts.answer_style,
             "insufficient_context": agent_res.insufficient_context,
+            "cancelled": agent_res.cancelled,
+            "pending_confirmations": agent_res.pending_confirmations,
         }
         return result, meta_dict, used_top_k
 
@@ -1189,6 +1413,8 @@ class QAService:
         replace_assistant_msg_id: str | None = None,
         requested_mode: str = "auto",
         on_tool_status: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
+        user_message_id: str = "",
     ) -> tuple[ConversationRecord, QueryResult, int]:
         used_top_k = effective_opts.top_k or self.config.similarity_top_k
 
@@ -1205,13 +1431,14 @@ class QAService:
                     effective_opts=effective_opts,
                     on_retrieved=on_retrieved,
                     on_tool_status=on_tool_status,
+                    stop_event=stop_event,
                 )
                 if self.auth is not None:
                     self.auth.record_system_event(
                         user_id,
                         "agent_query",
-                        "ok",
-                        f"AI Agent completed ({len(result.tool_calls)} tool call(s))",
+                        "stopped" if meta_dict.get("cancelled") else "ok",
+                        f"AI Agent {'stopped' if meta_dict.get('cancelled') else 'completed'} ({len(result.tool_calls)} tool call(s))",
                     )
             except StudyCompanionError as exc:
                 if self.auth is not None:
@@ -1226,12 +1453,13 @@ class QAService:
                 raise StudyCompanionError(friendly) from exc
 
             eff_mode = meta_dict["mode"]
+            msg_status = "stopped" if meta_dict.get("cancelled") else "completed"
             if replace_assistant_msg_id:
-                self._update_message_record(
+                assistant_msg = self._update_message_record(
                     user_id=user_id,
                     message_id=replace_assistant_msg_id,
                     content=result.answer,
-                    status="completed",
+                    status=msg_status,
                     answer_style=result.answer_style,
                     mode=eff_mode,
                     sources=self._sources_to_dicts(result.sources),
@@ -1239,17 +1467,28 @@ class QAService:
                     metadata=meta_dict,
                 )
             else:
-                self.append_message(
+                assistant_msg = self.append_message(
                     user_id=user_id,
                     conversation_id=conversation.id,
                     role="assistant",
                     content=result.answer,
                     answer_style=result.answer_style,
                     mode=eff_mode,
+                    status=msg_status,
                     sources=self._sources_to_dicts(result.sources),
                     retrieved_chunks=self._chunks_to_dicts(result.retrieved_chunks),
                     metadata=meta_dict,
                 )
+            self._record_agent_executions(
+                user_id=user_id,
+                conversation_id=conversation.id,
+                user_message_id=user_message_id,
+                assistant_message_id=assistant_msg.id,
+                user_message=question,
+                agent_response=result.answer,
+                tool_calls=result.tool_calls,
+                cancelled=bool(meta_dict.get("cancelled")),
+            )
             return self.get_conversation(user_id, conversation.id), result, used_top_k
 
         if strategy == "general":
@@ -1529,7 +1768,7 @@ class QAService:
         if self.auth is not None:
             self.auth.consume_ai_quota(user_id)
 
-        self.append_message(
+        user_msg = self.append_message(
             user_id=user_id,
             conversation_id=conversation.id,
             role="user",
@@ -1553,8 +1792,12 @@ class QAService:
         used_k = effective_opts.top_k or self.config.similarity_top_k
         agent_meta_extra: dict[str, Any] = {}
         eff_mode = strategy
+        agent_used_turn = False
+        agent_tool_calls_turn: list[dict[str, Any]] = []
+        agent_cancelled_turn = False
 
         if self._should_use_agent(mode, strategy):
+            agent_used_turn = True
             try:
                 agent_result, agent_meta, used_k = self._run_agent_turn(
                     user_id=user_id,
@@ -1564,13 +1807,18 @@ class QAService:
                     indexed_docs=indexed_docs,
                     effective_opts=effective_opts,
                     on_tool_status=on_tool_status,
+                    stop_event=cancel_ev,
                 )
+                agent_cancelled_turn = bool(agent_meta.get("cancelled"))
+                agent_tool_calls_turn = list(agent_result.tool_calls or [])
+                if agent_cancelled_turn:
+                    cancel_ev.set()
                 if self.auth is not None:
                     self.auth.record_system_event(
                         user_id,
                         "agent_query",
-                        "ok",
-                        f"AI Agent completed ({len(agent_result.tool_calls)} tool call(s))",
+                        "stopped" if agent_cancelled_turn else "ok",
+                        f"AI Agent {'stopped' if agent_cancelled_turn else 'completed'} ({len(agent_result.tool_calls)} tool call(s))",
                     )
             except Exception as exc:
                 friendly = (
@@ -1601,9 +1849,14 @@ class QAService:
                 "agent_type": agent_meta.get("agent_type", "FunctionAgent"),
                 "tool_calls": agent_result.tool_calls,
                 "reasoning_summary": agent_result.reasoning_summary,
+                "cancelled": agent_cancelled_turn,
+                "pending_confirmations": agent_meta.get("pending_confirmations") or [],
             }
 
             def _agent_stream_iter() -> Iterator[str]:
+                if agent_cancelled_turn:
+                    yield agent_result.answer
+                    return
                 for chunk in agent_result.answer.splitlines(keepends=True) or [agent_result.answer]:
                     if cancel_ev.is_set():
                         break
@@ -1716,6 +1969,17 @@ class QAService:
                     metadata=meta_dict,
                     error_message=failed_msg,
                 )
+                if agent_used_turn:
+                    self._record_agent_executions(
+                        user_id=user_id,
+                        conversation_id=conversation.id,
+                        user_message_id=user_msg.id,
+                        assistant_message_id=placeholder.id,
+                        user_message=cleaned,
+                        agent_response=final_text,
+                        tool_calls=agent_tool_calls_turn,
+                        cancelled=(was_stopped or agent_cancelled_turn),
+                    )
 
         return conversation, _wrapped_stream(), sources, chunks, summary, used_k
 
